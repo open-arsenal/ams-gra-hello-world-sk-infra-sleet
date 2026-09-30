@@ -93,56 +93,6 @@ To reduce duplicate pipelines, branch pipelines are skipped when an MR is open (
 | `scripts/` | `bundle.sh` (release packaging) |
 | `.cargo/` | `deny.toml`, `about.toml`, `about.hbs` (audit and license report configs) |
 
-## Release process
-
-Releases are triggered by pushing a calver tag:
-
-```bash
-git tag v2026.03.29
-git push origin v2026.03.29
-```
-
-Tags must point to commits that already have pushed SHA-tagged runtime and builder images from a branch or default-branch pipeline. The release pipeline promotes those existing images and does not rebuild from source.
-
-The CI release pipeline then:
-
-1. **Validates** — runs check, test, audit (including license checks)
-2. **Promotes** container images — retags `:sha` images as `:<tag>` (no rebuild)
-3. **Bundles** two tar artifacts:
-   - `sleet-<tag>.tar.gz` (runtime) — container image, compose file, config, licenses
-   - `sleet-<tag>-devkit.tar.gz` — adds builder image, source archive, dev compose overlay
-4. **Publishes** both tars to the GitLab Generic Package Registry
-5. **Creates** a GitLab Release with download links
-
-### Tag format
-
-- `v2026.03.29` — stable release
-- `v2026.03.29-alpha.1` — pre-release
-- `v2026.03.29-rc.1` — release candidate
-- `v2026.03.29-hotfix.1` — same-day fix after a stable release
-
-### What goes in the bundle
-
-Each release tar is self-contained and includes:
-
-| File | Purpose |
-|---|---|
-| `images/*.tar` | Container images (`podman load` ready) |
-| `compose.yaml` | Service definitions for `podman-compose up` |
-| `env.example` | Overridable environment variables |
-| `config/` | Example server and service configuration |
-| `spec/` | UCI schema files included in the runtime image |
-| `LICENSE` | Project license (Apache License 2.0) |
-| `INTENT.md` | Licensing intent for U.S. Federal Government contributions |
-| `LICENSES/` | Third-party dependency licenses |
-| `LICENSES/THIRD_PARTY_LICENSES.html` | Auto-generated license report for all Rust crate dependencies |
-| `manifest.json` | Provenance metadata (tag, commit SHA, pipeline URL) |
-| `SHA256SUMS` | Integrity verification for all files in the bundle |
-
-Bundled compose files reference the release tag rather than `latest`.
-
-The devkit variant additionally includes `source/` (source archive), `compose.dev.yaml` (builder overlay), and the builder container image.
-
 ## Licensing
 
 Sleet is licensed under the Apache License 2.0. See `LICENSE` and `INTENT.md`.
