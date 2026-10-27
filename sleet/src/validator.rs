@@ -1,7 +1,9 @@
 //! Structural validation of OMS JSON messages against an XSD-derived schema.
 
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde_json::Value;
 
 use crate::facets::{CompiledFacets, FacetViolation as RuntimeFacetViolation};
@@ -30,6 +32,8 @@ pub enum ValidationError {
     UnknownMember { path: String, member: String },
     /// A required element is missing from the JSON object.
     MissingRequiredMember { path: String, member: String },
+    /// An element with `maxOccurs="0"` was present in the JSON object.
+    ProhibitedMember { path: String, member: String },
     /// Array/scalar mismatch based on `maxOccurs`.
     OccurrenceMismatch { path: String, expected_array: bool },
     /// An `xs:choice` group has zero or more than one member present.
@@ -166,6 +170,12 @@ fn validate_complex_type(
         let member_path = format!("{path}.{}", element.name);
         match obj.get(&element.name) {
             Some(member_value) => {
+                if element.max_occurs == MaxOccurs::Bounded(0) {
+                    return Err(ValidationError::ProhibitedMember {
+                        path: path.to_owned(),
+                        member: element.name.clone(),
+                    });
+                }
                 validate_element_occurrence(schema, element, member_value, &member_path)?;
             }
             None => {
@@ -382,6 +392,7 @@ fn collect_choice_elements(schema: &Schema, content: &ComplexContent) -> Vec<Str
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_simple_type(
     schema: &Schema,
     st: &SimpleType,
@@ -449,6 +460,86 @@ fn validate_simple_type(
                 });
             }
         }
+        SimpleValueKind::DateTime => {
+            let Some(text) = value.as_str() else {
+                return Err(ValidationError::TypeMismatch {
+                    path: path.to_owned(),
+                    expected: "string",
+                    found: value_kind(value),
+                });
+            };
+            if !validate_date_time(text) {
+                return Err(ValidationError::FacetViolation {
+                    path: path.to_owned(),
+                    facet: "lexicalRepresentation".to_owned(),
+                    detail: format!("value '{text}' is not a valid xs:dateTime"),
+                });
+            }
+        }
+        SimpleValueKind::Date => {
+            let Some(text) = value.as_str() else {
+                return Err(ValidationError::TypeMismatch {
+                    path: path.to_owned(),
+                    expected: "string",
+                    found: value_kind(value),
+                });
+            };
+            if !validate_date(text) {
+                return Err(ValidationError::FacetViolation {
+                    path: path.to_owned(),
+                    facet: "lexicalRepresentation".to_owned(),
+                    detail: format!("value '{text}' is not a valid xs:date"),
+                });
+            }
+        }
+        SimpleValueKind::Time => {
+            let Some(text) = value.as_str() else {
+                return Err(ValidationError::TypeMismatch {
+                    path: path.to_owned(),
+                    expected: "string",
+                    found: value_kind(value),
+                });
+            };
+            if !validate_time(text) {
+                return Err(ValidationError::FacetViolation {
+                    path: path.to_owned(),
+                    facet: "lexicalRepresentation".to_owned(),
+                    detail: format!("value '{text}' is not a valid xs:time"),
+                });
+            }
+        }
+        SimpleValueKind::HexBinary => {
+            let Some(text) = value.as_str() else {
+                return Err(ValidationError::TypeMismatch {
+                    path: path.to_owned(),
+                    expected: "string",
+                    found: value_kind(value),
+                });
+            };
+            if !validate_hex_binary(text) {
+                return Err(ValidationError::FacetViolation {
+                    path: path.to_owned(),
+                    facet: "lexicalRepresentation".to_owned(),
+                    detail: format!("value '{text}' is not a valid xs:hexBinary"),
+                });
+            }
+        }
+        SimpleValueKind::Base64Binary => {
+            let Some(text) = value.as_str() else {
+                return Err(ValidationError::TypeMismatch {
+                    path: path.to_owned(),
+                    expected: "string",
+                    found: value_kind(value),
+                });
+            };
+            if !validate_base64_binary(text) {
+                return Err(ValidationError::FacetViolation {
+                    path: path.to_owned(),
+                    facet: "lexicalRepresentation".to_owned(),
+                    detail: format!("value '{text}' is not a valid xs:base64Binary"),
+                });
+            }
+        }
     }
 
     validate_facets(schema, st, value, path, &primitive)
@@ -461,6 +552,11 @@ enum SimpleValueKind {
     Integer(IntegerConstraint),
     Float,
     String,
+    DateTime,
+    Date,
+    Time,
+    HexBinary,
+    Base64Binary,
 }
 
 impl SimpleValueKind {
@@ -469,6 +565,11 @@ impl SimpleValueKind {
             "xs:boolean" => Self::Boolean,
             "xs:decimal" => Self::Decimal,
             "xs:float" | "xs:double" => Self::Float,
+            "xs:dateTime" => Self::DateTime,
+            "xs:date" => Self::Date,
+            "xs:time" => Self::Time,
+            "xs:hexBinary" => Self::HexBinary,
+            "xs:base64Binary" => Self::Base64Binary,
             _ => Self::String,
         }
     }
@@ -569,9 +670,68 @@ fn builtin_value_kind(type_name: &str) -> Option<SimpleValueKind> {
             min: Some(0),
             max: Some(i128::from(u8::MAX)),
         })),
+        "xs:dateTime" => Some(SimpleValueKind::DateTime),
+        "xs:date" => Some(SimpleValueKind::Date),
+        "xs:time" => Some(SimpleValueKind::Time),
+        "xs:hexBinary" => Some(SimpleValueKind::HexBinary),
+        "xs:base64Binary" => Some(SimpleValueKind::Base64Binary),
         other if other.starts_with("xs:") => Some(SimpleValueKind::String),
         _ => None,
     }
+}
+
+static DATETIME_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^-?\d{4,}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$").expect("valid regex")
+});
+
+static DATE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^-?\d{4,}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$",
+    )
+    .expect("valid regex")
+});
+
+static TIME_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$")
+        .expect("valid regex")
+});
+
+fn validate_date_time(s: &str) -> bool {
+    DATETIME_REGEX.is_match(s)
+}
+
+fn validate_date(s: &str) -> bool {
+    DATE_REGEX.is_match(s)
+}
+
+fn validate_time(s: &str) -> bool {
+    TIME_REGEX.is_match(s)
+}
+
+fn validate_hex_binary(s: &str) -> bool {
+    s.len().is_multiple_of(2) && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn validate_base64_binary(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if chars.is_empty() {
+        return true;
+    }
+    if !chars.len().is_multiple_of(4) {
+        return false;
+    }
+    let mut padding = 0;
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '=' {
+            padding += 1;
+            if padding > 2 || (chars.len() - i) > 2 {
+                return false;
+            }
+        } else if padding > 0 || (!c.is_ascii_alphanumeric() && c != '+' && c != '/') {
+            return false;
+        }
+    }
+    true
 }
 
 fn validate_integer_value(
@@ -741,6 +901,29 @@ mod tests {
                 },
             },
         );
+        schema.simple_types.insert(
+            "LargeLongType".to_owned(),
+            SimpleType {
+                name: Some("LargeLongType".to_owned()),
+                restriction: Restriction {
+                    base: "xs:long".to_owned(),
+                    facets: vec![Facet::MinInclusive("9007199254740993".to_owned())],
+                },
+            },
+        );
+        schema.simple_types.insert(
+            "BoundedUnitIntervalType".to_owned(),
+            SimpleType {
+                name: Some("BoundedUnitIntervalType".to_owned()),
+                restriction: Restriction {
+                    base: "xs:double".to_owned(),
+                    facets: vec![
+                        Facet::MinInclusive("0.0".to_owned()),
+                        Facet::MaxInclusive("1.0".to_owned()),
+                    ],
+                },
+            },
+        );
     }
 
     #[allow(clippy::too_many_lines)]
@@ -858,6 +1041,65 @@ mod tests {
                 },
             },
         );
+        schema.complex_types.insert(
+            "ProhibitedMemberType".to_owned(),
+            ComplexType {
+                name: "ProhibitedMemberType".to_owned(),
+                abstract_: false,
+                content: ComplexContent::Sequence {
+                    elements: vec![
+                        named_element("Allowed", "IdType", 1, MaxOccurs::Bounded(1)),
+                        named_element("Prohibited", "IdType", 0, MaxOccurs::Bounded(0)),
+                    ],
+                },
+            },
+        );
+        schema.complex_types.insert(
+            "NestedProhibitedParentType".to_owned(),
+            ComplexType {
+                name: "NestedProhibitedParentType".to_owned(),
+                abstract_: false,
+                content: ComplexContent::Sequence {
+                    elements: vec![named_element(
+                        "Child",
+                        "ProhibitedMemberType",
+                        1,
+                        MaxOccurs::Bounded(1),
+                    )],
+                },
+            },
+        );
+        schema.complex_types.insert(
+            "ChoiceWithProhibitedType".to_owned(),
+            ComplexType {
+                name: "ChoiceWithProhibitedType".to_owned(),
+                abstract_: false,
+                content: ComplexContent::Choice {
+                    elements: vec![
+                        named_element("AllowedChoice", "IdType", 1, MaxOccurs::Bounded(1)),
+                        named_element("ProhibitedChoice", "ScoreType", 0, MaxOccurs::Bounded(0)),
+                    ],
+                },
+            },
+        );
+        schema.complex_types.insert(
+            "NumericFacetMessageType".to_owned(),
+            ComplexType {
+                name: "NumericFacetMessageType".to_owned(),
+                abstract_: false,
+                content: ComplexContent::Sequence {
+                    elements: vec![
+                        named_element("LargeVal", "LargeLongType", 0, MaxOccurs::Bounded(1)),
+                        named_element(
+                            "UnitRatio",
+                            "BoundedUnitIntervalType",
+                            0,
+                            MaxOccurs::Bounded(1),
+                        ),
+                    ],
+                },
+            },
+        );
     }
 
     fn build_schema() -> Schema {
@@ -871,6 +1113,10 @@ mod tests {
             ("WrapperMessage", "WrapperType"),
             ("NestedFacetMessage", "NestedFacetType"),
             ("PatternFacetMessage", "PatternFacetType"),
+            ("ProhibitedMessage", "ProhibitedMemberType"),
+            ("NestedProhibitedMessage", "NestedProhibitedParentType"),
+            ("ChoiceWithProhibitedMessage", "ChoiceWithProhibitedType"),
+            ("NumericFacetMessage", "NumericFacetMessageType"),
         ] {
             schema.global_elements.insert(
                 name.to_owned(),
@@ -880,7 +1126,9 @@ mod tests {
             );
         }
 
-        schema.compile_facets();
+        schema
+            .compile_facets()
+            .expect("facet compilation should succeed in test schema");
         schema
     }
 
@@ -1263,6 +1511,240 @@ mod tests {
     }
 
     #[test]
+    fn validates_builtin_datetime_lexical_rules() {
+        let schema = Schema::new();
+        let st = schema.simple_types.get("xs:dateTime").expect("xs:dateTime");
+
+        assert!(validate_simple_type(&schema, st, &json!("2026-10-07T14:30:00Z"), "root").is_ok());
+        assert!(
+            validate_simple_type(&schema, st, &json!("2026-10-07T14:30:00.123+05:00"), "root")
+                .is_ok()
+        );
+
+        let err = validate_simple_type(&schema, st, &json!("2026-99-99"), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
+
+        let err = validate_simple_type(&schema, st, &json!("not-a-datetime"), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
+    }
+
+    #[test]
+    fn validates_builtin_binary_lexical_rules() {
+        let schema = Schema::new();
+        let hex_st = schema
+            .simple_types
+            .get("xs:hexBinary")
+            .expect("xs:hexBinary");
+
+        assert!(validate_simple_type(&schema, hex_st, &json!("deadbeef"), "root").is_ok());
+        assert!(validate_simple_type(&schema, hex_st, &json!("0A1B2C3D"), "root").is_ok());
+        assert!(validate_simple_type(&schema, hex_st, &json!(""), "root").is_ok());
+
+        let err = validate_simple_type(&schema, hex_st, &json!("not_hex!"), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
+
+        let err = validate_simple_type(&schema, hex_st, &json!("abc"), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
+
+        let b64_st = schema
+            .simple_types
+            .get("xs:base64Binary")
+            .expect("xs:base64Binary");
+        assert!(validate_simple_type(&schema, b64_st, &json!("SGVsbG8gV29ybGQ="), "root").is_ok());
+        assert!(validate_simple_type(&schema, b64_st, &json!(""), "root").is_ok());
+
+        let err = validate_simple_type(&schema, b64_st, &json!("SGVsbG8"), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
+
+        let err = validate_simple_type(&schema, b64_st, &json!("SG=sbG8="), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
+    }
+
+    #[test]
+    fn validates_builtin_date_and_time_lexical_rules() {
+        let schema = Schema::new();
+        let date_st = schema.simple_types.get("xs:date").expect("xs:date");
+
+        assert!(validate_simple_type(&schema, date_st, &json!("2026-10-07"), "root").is_ok());
+        assert!(validate_simple_type(&schema, date_st, &json!("2026-10-07Z"), "root").is_ok());
+        assert!(validate_simple_type(&schema, date_st, &json!("2026-10-07+05:00"), "root").is_ok());
+        assert!(validate_simple_type(&schema, date_st, &json!("-0001-01-01"), "root").is_ok());
+
+        let err = validate_simple_type(&schema, date_st, &json!("2026-99-99"), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
+
+        let err = validate_simple_type(&schema, date_st, &json!("2026-10-07T14:30:00Z"), "root")
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
+
+        let err = validate_simple_type(&schema, date_st, &json!("not-a-date"), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
+
+        let time_st = schema.simple_types.get("xs:time").expect("xs:time");
+
+        assert!(validate_simple_type(&schema, time_st, &json!("14:30:00"), "root").is_ok());
+        assert!(validate_simple_type(&schema, time_st, &json!("14:30:00Z"), "root").is_ok());
+        assert!(
+            validate_simple_type(&schema, time_st, &json!("14:30:00.123+05:00"), "root").is_ok()
+        );
+
+        let err = validate_simple_type(&schema, time_st, &json!("25:00:00"), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
+
+        let err = validate_simple_type(&schema, time_st, &json!("14:60:00"), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
+
+        let err = validate_simple_type(&schema, time_st, &json!("14:30"), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
+
+        let err = validate_simple_type(&schema, time_st, &json!("not-a-time"), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
+    }
+
+    #[test]
+    fn validates_derived_types_lexical_rules() {
+        let mut schema = Schema::new();
+        schema.simple_types.insert(
+            "CustomDateTime".to_owned(),
+            simple("CustomDateTime", "xs:dateTime"),
+        );
+        schema
+            .simple_types
+            .insert("CustomDate".to_owned(), simple("CustomDate", "xs:date"));
+        schema
+            .simple_types
+            .insert("CustomTime".to_owned(), simple("CustomTime", "xs:time"));
+        schema
+            .simple_types
+            .insert("CustomHex".to_owned(), simple("CustomHex", "xs:hexBinary"));
+        schema.simple_types.insert(
+            "CustomBase64".to_owned(),
+            simple("CustomBase64", "xs:base64Binary"),
+        );
+
+        let custom_dt = schema.simple_types.get("CustomDateTime").unwrap();
+        assert!(
+            validate_simple_type(&schema, custom_dt, &json!("2026-10-07T14:30:00Z"), "root")
+                .is_ok()
+        );
+        let err =
+            validate_simple_type(&schema, custom_dt, &json!("2026-99-99"), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
+
+        let custom_date = schema.simple_types.get("CustomDate").unwrap();
+        assert!(validate_simple_type(&schema, custom_date, &json!("2026-10-07"), "root").is_ok());
+        let err =
+            validate_simple_type(&schema, custom_date, &json!("2026-99-99"), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
+
+        let custom_time = schema.simple_types.get("CustomTime").unwrap();
+        assert!(validate_simple_type(&schema, custom_time, &json!("14:30:00Z"), "root").is_ok());
+        let err =
+            validate_simple_type(&schema, custom_time, &json!("not-a-time"), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
+
+        let custom_hex = schema.simple_types.get("CustomHex").unwrap();
+        assert!(validate_simple_type(&schema, custom_hex, &json!("CAFEBABE"), "root").is_ok());
+        let err =
+            validate_simple_type(&schema, custom_hex, &json!("not_hex!"), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
+
+        let custom_b64 = schema.simple_types.get("CustomBase64").unwrap();
+        assert!(validate_simple_type(&schema, custom_b64, &json!("SGVsbG8="), "root").is_ok());
+        let err =
+            validate_simple_type(&schema, custom_b64, &json!("bad_base64!"), "root").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "lexicalRepresentation"
+        ));
+    }
+
+    #[test]
+    fn rejects_non_string_for_lexical_types() {
+        let schema = Schema::new();
+        for type_name in [
+            "xs:dateTime",
+            "xs:date",
+            "xs:time",
+            "xs:hexBinary",
+            "xs:base64Binary",
+        ] {
+            let st = schema.simple_types.get(type_name).unwrap();
+
+            let err = validate_simple_type(&schema, st, &json!(12345), "root").unwrap_err();
+            assert!(matches!(
+                err,
+                ValidationError::TypeMismatch {
+                    expected: "string",
+                    found: "number",
+                    ..
+                }
+            ));
+
+            let err = validate_simple_type(&schema, st, &json!(true), "root").unwrap_err();
+            assert!(matches!(
+                err,
+                ValidationError::TypeMismatch {
+                    expected: "string",
+                    found: "boolean",
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
     fn error_type_mismatch_float_special() {
         let schema = build_schema();
         let err = validate_oms_json(
@@ -1372,5 +1854,185 @@ mod tests {
 
         let result = validate_oms_json(&schema, &value).unwrap();
         assert_eq!(result.message_name, "WrapperMessage");
+    }
+
+    #[test]
+    fn error_prohibited_member_rejected_for_any_value() {
+        let schema = build_schema();
+        for bad_value in [
+            json!("scalar_value"),
+            json!(42),
+            json!(true),
+            json!(null),
+            json!([]),
+            json!(["item1", "item2"]),
+            json!({ "nested": "data" }),
+        ] {
+            let err = validate_oms_json(
+                &schema,
+                &json!({
+                    "ProhibitedMessage": {
+                        "Allowed": "ok",
+                        "Prohibited": bad_value
+                    }
+                }),
+            )
+            .unwrap_err();
+
+            assert_eq!(
+                err,
+                ValidationError::ProhibitedMember {
+                    path: "ProhibitedMessage".to_owned(),
+                    member: "Prohibited".to_owned(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn validate_success_prohibited_member_omitted() {
+        let schema = build_schema();
+        let value = json!({
+            "ProhibitedMessage": {
+                "Allowed": "valid_string"
+            }
+        });
+
+        let result = validate_oms_json(&schema, &value).unwrap();
+        assert_eq!(result.message_name, "ProhibitedMessage");
+    }
+
+    #[test]
+    fn error_prohibited_member_nested_path() {
+        let schema = build_schema();
+        let err = validate_oms_json(
+            &schema,
+            &json!({
+                "NestedProhibitedMessage": {
+                    "Child": {
+                        "Allowed": "ok",
+                        "Prohibited": "scalar_value"
+                    }
+                }
+            }),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ValidationError::ProhibitedMember {
+                path: "NestedProhibitedMessage.Child".to_owned(),
+                member: "Prohibited".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn choice_prohibited_branch_enforcement() {
+        let schema = build_schema();
+
+        // Selecting prohibited branch fails
+        let err = validate_oms_json(
+            &schema,
+            &json!({
+                "ChoiceWithProhibitedMessage": {
+                    "ProhibitedChoice": 42
+                }
+            }),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ValidationError::ProhibitedMember {
+                path: "ChoiceWithProhibitedMessage".to_owned(),
+                member: "ProhibitedChoice".to_owned(),
+            }
+        );
+
+        // Selecting allowed branch succeeds
+        let value = json!({
+            "ChoiceWithProhibitedMessage": {
+                "AllowedChoice": "valid_string"
+            }
+        });
+        let result = validate_oms_json(&schema, &value).unwrap();
+        assert_eq!(result.message_name, "ChoiceWithProhibitedMessage");
+    }
+
+    #[test]
+    fn integer_range_preserves_64bit_precision_end_to_end() {
+        let schema = build_schema();
+
+        // 9007199254740992 < 9007199254740993 must fail
+        let below = json!({
+            "NumericFacetMessage": {
+                "LargeVal": 9_007_199_254_740_992_i64
+            }
+        });
+        let err = validate_oms_json(&schema, &below).expect_err("should reject 2^53");
+        assert!(matches!(
+            err,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "minInclusive"
+        ));
+
+        // 9007199254740993 == 9007199254740993 must succeed
+        let exact = json!({
+            "NumericFacetMessage": {
+                "LargeVal": 9_007_199_254_740_993_i64
+            }
+        });
+        assert!(validate_oms_json(&schema, &exact).is_ok());
+    }
+
+    #[test]
+    fn special_float_range_facet_end_to_end() {
+        let schema = build_schema();
+
+        // Infinity > 1.0 must fail
+        let inf = json!({
+            "NumericFacetMessage": {
+                "UnitRatio": "Infinity"
+            }
+        });
+        let err_inf =
+            validate_oms_json(&schema, &inf).expect_err("Infinity should fail [0.0, 1.0]");
+        assert!(matches!(
+            err_inf,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "maxInclusive"
+        ));
+
+        // -Infinity < 0.0 must fail
+        let neg_inf = json!({
+            "NumericFacetMessage": {
+                "UnitRatio": "-Infinity"
+            }
+        });
+        let err_neg_inf =
+            validate_oms_json(&schema, &neg_inf).expect_err("-Infinity should fail [0.0, 1.0]");
+        assert!(matches!(
+            err_neg_inf,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "minInclusive"
+        ));
+
+        // NaN cannot satisfy interval
+        let nan = json!({
+            "NumericFacetMessage": {
+                "UnitRatio": "NaN"
+            }
+        });
+        let err_nan = validate_oms_json(&schema, &nan).expect_err("NaN should fail [0.0, 1.0]");
+        assert!(matches!(
+            err_nan,
+            ValidationError::FacetViolation { ref facet, .. } if facet == "minInclusive"
+        ));
+
+        // 0.5 is within [0.0, 1.0]
+        let valid = json!({
+            "NumericFacetMessage": {
+                "UnitRatio": 0.5
+            }
+        });
+        assert!(validate_oms_json(&schema, &valid).is_ok());
     }
 }

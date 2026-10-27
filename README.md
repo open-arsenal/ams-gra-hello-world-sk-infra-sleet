@@ -12,6 +12,7 @@
 - [Installation](#installation)
 - [Configuration](#configuration)
 - [Basic Usage](#basic-usage)
+- [Supported Development Paths](#supported-development-paths)
 - [Testing](#testing)
 - [Architecture](#architecture)
 - [Documentation](#documentation)
@@ -112,9 +113,42 @@ make compose-dev-up
 
 ```bash
 make fetch-spec
-make host-build
+make build
 ./target/debug/sleet config/server.toml
 ```
+
+## Supported Development Paths
+
+This repository adopts the Unified Makefile Contract (`CONTAINER ?= 0`) and supports four development workflows:
+
+### 1. Direct Host Execution (Default)
+Run validation and builds directly on the host using the local Rust toolchain:
+```bash
+make check       # Format, Clippy, and documentation checks
+make test        # Run schema self-test and workspace test suite
+make gate-fast   # Fast iteration loop (check-fast + test-fast)
+make gate        # Full validation gate (check + test + audit)
+make build       # Compile workspace in debug profile
+```
+
+### 2. Containerized Development (`CONTAINER=1`)
+Wrap execution in a development container via Podman without installing local Rust tooling:
+```bash
+export CONTAINER=1
+make gate-fast   # Executes check-fast and test-fast inside sleet-dev container
+make gate        # Executes full validation gate inside container
+```
+
+### 3. Container Image Assembly
+Build the multi-stage container images locally:
+```bash
+make build-runtime-image    # Build minimal production runtime image (sleet:latest)
+make build-builder-image    # Build builder/dev images (sleet-builder:latest, sleet-dev:latest)
+make image                  # Alias to build-runtime-image
+```
+
+### 4. Devcontainer Integration
+Open in VS Code Dev Containers or any OCI-compliant devcontainer CLI (`.devcontainer/devcontainer.json` targets the `dev` stage in `Containerfile`).
 
 ## Testing
 

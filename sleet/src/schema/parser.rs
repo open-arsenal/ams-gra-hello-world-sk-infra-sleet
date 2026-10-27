@@ -3,7 +3,7 @@
 //! Uses `quick-xml` to read XSD files and produce the corresponding
 //! `Schema` model structs used by the runtime payload validator.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -31,6 +31,8 @@ pub enum SchemaError {
     Xml { path: PathBuf, message: String },
     /// Circular `xs:include` dependency detected.
     CircularInclude { path: PathBuf },
+    /// Facet constraint compilation failed.
+    FacetCompilation { message: String },
 }
 
 impl fmt::Display for SchemaError {
@@ -40,6 +42,9 @@ impl fmt::Display for SchemaError {
             Self::Xml { path, message } => write!(f, "{}: XML error: {message}", path.display()),
             Self::CircularInclude { path } => {
                 write!(f, "{}: circular xs:include detected", path.display())
+            }
+            Self::FacetCompilation { message } => {
+                write!(f, "facet compilation error: {message}")
             }
         }
     }
@@ -57,13 +62,29 @@ pub fn parse(path: &Path) -> Result<Schema, SchemaError> {
     let mut parsed = HashSet::new();
     let mut active = HashSet::new();
     parse_file(path, &mut schema, &mut parsed, &mut active)?;
-    schema.compile_facets();
+    schema
+        .compile_facets()
+        .map_err(|message| SchemaError::FacetCompilation { message })?;
     Ok(schema)
 }
 
 // ---------------------------------------------------------------------------
 // Parser state types
 // ---------------------------------------------------------------------------
+
+struct ParseContext<'a> {
+    base_dir: &'a Path,
+    namespaces: &'a HashMap<String, String>,
+    target_namespace: Option<&'a str>,
+}
+
+struct ComplexTypeState {
+    name: String,
+    abstract_: bool,
+    elements: Vec<Element>,
+    content_kind: ContentKind,
+    extension: Option<(String, Option<Box<ExtensionContent>>)>,
+}
 
 const XS_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema";
 
@@ -154,6 +175,8 @@ fn parse_file(
         let file_path = path.to_path_buf();
 
         let mut xs_prefix: Option<String> = None;
+        let mut namespaces: HashMap<String, String> = HashMap::new();
+        let mut current_target_ns: Option<String> = None;
         let mut stack: Vec<ParseState> = Vec::new();
         let mut buf = Vec::new();
 
@@ -175,6 +198,8 @@ fn parse_file(
 
                     if xs_prefix.is_none() && local == "schema" {
                         xs_prefix = detect_xs_prefix(e);
+                        namespaces = extract_namespaces(e);
+                        current_target_ns = get_attr(e, "targetNamespace");
                         extract_schema_attrs(e, schema);
                         stack.push(ParseState::SchemaRoot);
                         buf.clear();
@@ -192,7 +217,13 @@ fn parse_file(
                         continue;
                     }
 
-                    on_start(local, e, &mut stack, schema, base_dir, parsed, active)?;
+                    let ctx = ParseContext {
+                        base_dir,
+                        namespaces: &namespaces,
+                        target_namespace: current_target_ns.as_deref(),
+                    };
+
+                    on_start(local, e, &mut stack, schema, &ctx, parsed, active)?;
                 }
 
                 Event::Empty(ref e) => {
@@ -210,11 +241,17 @@ fn parse_file(
                         continue;
                     }
 
-                    on_empty(local, e, &mut stack, schema, base_dir, parsed, active)?;
+                    let ctx = ParseContext {
+                        base_dir,
+                        namespaces: &namespaces,
+                        target_namespace: current_target_ns.as_deref(),
+                    };
+
+                    on_empty(local, e, &mut stack, schema, &ctx, parsed, active)?;
                 }
 
                 Event::End(_) => {
-                    on_end(&mut stack, schema);
+                    on_end(&mut stack, schema, current_target_ns.as_deref());
                 }
 
                 _ => {}
@@ -261,18 +298,18 @@ fn on_start(
     e: &quick_xml::events::BytesStart<'_>,
     stack: &mut Vec<ParseState>,
     schema: &mut Schema,
-    base_dir: &Path,
+    ctx: &ParseContext<'_>,
     parsed: &mut HashSet<PathBuf>,
     active: &mut HashSet<PathBuf>,
 ) -> Result<(), SchemaError> {
     match local {
         "include" => {
             if let Some(loc) = get_attr(e, "schemaLocation") {
-                parse_file(&base_dir.join(&loc), schema, parsed, active)?;
+                parse_file(&ctx.base_dir.join(&loc), schema, parsed, active)?;
             }
             stack.push(ParseState::Skip { depth: 1 });
         }
-        "element" => push_element_start(e, stack, schema),
+        "element" => push_element_start(e, stack, schema, ctx),
         "complexType" => {
             let name = get_attr(e, "name").unwrap_or_default();
             let abstract_ = get_attr(e, "abstract").as_deref() == Some("true");
@@ -298,7 +335,11 @@ fn on_start(
         }),
         "complexContent" => stack.push(ParseState::ComplexContentWrapper),
         "extension" => {
-            let base = resolve_type_ref(&get_attr(e, "base").unwrap_or_default());
+            let base = resolve_type_ref(
+                &get_attr(e, "base").unwrap_or_default(),
+                ctx.namespaces,
+                ctx.target_namespace,
+            );
             stack.push(ParseState::Extension {
                 base,
                 elements: Vec::new(),
@@ -306,7 +347,11 @@ fn on_start(
             });
         }
         "restriction" => {
-            let base = resolve_type_ref(&get_attr(e, "base").unwrap_or_default());
+            let base = resolve_type_ref(
+                &get_attr(e, "base").unwrap_or_default(),
+                ctx.namespaces,
+                ctx.target_namespace,
+            );
             stack.push(ParseState::Restriction {
                 base,
                 facets: Vec::new(),
@@ -332,6 +377,7 @@ fn push_element_start(
     e: &quick_xml::events::BytesStart<'_>,
     stack: &mut Vec<ParseState>,
     schema: &mut Schema,
+    ctx: &ParseContext<'_>,
 ) {
     let name = get_attr(e, "name").unwrap_or_default();
     let type_attr = get_attr(e, "type");
@@ -343,14 +389,15 @@ fn push_element_start(
         schema.global_elements.insert(
             name.clone(),
             GlobalElement {
-                type_name: resolve_type_ref(type_name),
+                type_name: resolve_type_ref(type_name, ctx.namespaces, ctx.target_namespace),
             },
         );
     }
 
     stack.push(ParseState::Element {
         name,
-        type_ref: type_attr.map(|t| TypeRef::Named(resolve_type_ref(&t))),
+        type_ref: type_attr
+            .map(|t| TypeRef::Named(resolve_type_ref(&t, ctx.namespaces, ctx.target_namespace))),
         min_occurs,
         max_occurs,
         is_global,
@@ -366,23 +413,31 @@ fn on_empty(
     e: &quick_xml::events::BytesStart<'_>,
     stack: &mut [ParseState],
     schema: &mut Schema,
-    base_dir: &Path,
+    ctx: &ParseContext<'_>,
     parsed: &mut HashSet<PathBuf>,
     active: &mut HashSet<PathBuf>,
 ) -> Result<(), SchemaError> {
     match local {
         "include" => {
             if let Some(loc) = get_attr(e, "schemaLocation") {
-                parse_file(&base_dir.join(&loc), schema, parsed, active)?;
+                parse_file(&ctx.base_dir.join(&loc), schema, parsed, active)?;
             }
         }
-        "element" => handle_empty_element(e, stack, schema),
+        "element" => handle_empty_element(e, stack, schema, ctx),
         "extension" => {
-            let base = resolve_type_ref(&get_attr(e, "base").unwrap_or_default());
+            let base = resolve_type_ref(
+                &get_attr(e, "base").unwrap_or_default(),
+                ctx.namespaces,
+                ctx.target_namespace,
+            );
             propagate_extension(stack, base, None);
         }
         "restriction" => {
-            let base = resolve_type_ref(&get_attr(e, "base").unwrap_or_default());
+            let base = resolve_type_ref(
+                &get_attr(e, "base").unwrap_or_default(),
+                ctx.namespaces,
+                ctx.target_namespace,
+            );
             if let Some(ParseState::SimpleType { restriction, .. }) = stack.last_mut() {
                 *restriction = Some(Restriction {
                     base,
@@ -409,6 +464,7 @@ fn handle_empty_element(
     e: &quick_xml::events::BytesStart<'_>,
     stack: &mut [ParseState],
     schema: &mut Schema,
+    ctx: &ParseContext<'_>,
 ) {
     let name = get_attr(e, "name").unwrap_or_default();
     let type_attr = get_attr(e, "type");
@@ -417,16 +473,17 @@ fn handle_empty_element(
     let is_global = matches!(stack.last(), Some(ParseState::SchemaRoot));
 
     if is_global {
-        let type_name = type_attr
-            .as_ref()
-            .map_or_else(|| "xs:anySimpleType".to_owned(), |t| resolve_type_ref(t));
+        let type_name = type_attr.as_ref().map_or_else(
+            || "xs:anySimpleType".to_owned(),
+            |t| resolve_type_ref(t, ctx.namespaces, ctx.target_namespace),
+        );
         schema
             .global_elements
             .insert(name, GlobalElement { type_name });
     } else {
         let type_ref = type_attr.map_or_else(
             || TypeRef::Named("xs:anySimpleType".to_owned()),
-            |t| TypeRef::Named(resolve_type_ref(&t)),
+            |t| TypeRef::Named(resolve_type_ref(&t, ctx.namespaces, ctx.target_namespace)),
         );
         push_element_to_parent(
             stack,
@@ -444,7 +501,7 @@ fn handle_empty_element(
 // End element
 // ---------------------------------------------------------------------------
 
-fn on_end(stack: &mut Vec<ParseState>, schema: &mut Schema) {
+fn on_end(stack: &mut Vec<ParseState>, schema: &mut Schema, target_namespace: Option<&str>) {
     let Some(state) = stack.pop() else {
         return;
     };
@@ -472,7 +529,14 @@ fn on_end(stack: &mut Vec<ParseState>, schema: &mut Schema) {
             if let Some(ParseState::Element { type_ref, .. }) = stack.last_mut() {
                 *type_ref = Some(TypeRef::AnonymousSimple(Box::new(st)));
             } else if let Some(n) = name {
-                schema.simple_types.insert(n, st);
+                let type_key = match (target_namespace, schema.target_namespace.as_deref()) {
+                    (Some(curr_ns), Some(root_ns)) if curr_ns != root_ns => {
+                        format!("{{{curr_ns}}}{n}")
+                    }
+                    (Some(curr_ns), None) => format!("{{{curr_ns}}}{n}"),
+                    _ => n,
+                };
+                schema.simple_types.insert(type_key, st);
             }
         }
 
@@ -512,11 +576,14 @@ fn on_end(stack: &mut Vec<ParseState>, schema: &mut Schema) {
             end_complex_type(
                 schema,
                 stack,
-                name,
-                abstract_,
-                elements,
-                content_kind,
-                extension,
+                ComplexTypeState {
+                    name,
+                    abstract_,
+                    elements,
+                    content_kind,
+                    extension,
+                },
+                target_namespace,
             );
         }
 
@@ -560,36 +627,44 @@ fn merge_elements_into_parent(stack: &mut [ParseState], elements: Vec<Element>, 
 fn end_complex_type(
     schema: &mut Schema,
     stack: &mut [ParseState],
-    name: String,
-    abstract_: bool,
-    elements: Vec<Element>,
-    content_kind: ContentKind,
-    extension: Option<(String, Option<Box<ExtensionContent>>)>,
+    ct_state: ComplexTypeState,
+    target_namespace: Option<&str>,
 ) {
-    let content = if let Some((base, ext_content)) = extension {
+    let content = if let Some((base, ext_content)) = ct_state.extension {
         ComplexContent::Extension {
             base,
             content: ext_content,
         }
-    } else if elements.is_empty() {
+    } else if ct_state.elements.is_empty() {
         ComplexContent::Empty
     } else {
-        match content_kind {
-            ContentKind::Choice => ComplexContent::Choice { elements },
-            ContentKind::Sequence | ContentKind::Unknown => ComplexContent::Sequence { elements },
+        match ct_state.content_kind {
+            ContentKind::Choice => ComplexContent::Choice {
+                elements: ct_state.elements,
+            },
+            ContentKind::Sequence | ContentKind::Unknown => ComplexContent::Sequence {
+                elements: ct_state.elements,
+            },
         }
     };
 
     let ct = ComplexType {
-        name: name.clone(),
-        abstract_,
+        name: ct_state.name.clone(),
+        abstract_: ct_state.abstract_,
         content,
     };
 
     if let Some(ParseState::Element { type_ref, .. }) = stack.last_mut() {
         *type_ref = Some(TypeRef::AnonymousComplex(Box::new(ct)));
-    } else if !name.is_empty() {
-        schema.complex_types.insert(name, ct);
+    } else if !ct_state.name.is_empty() {
+        let type_key = match (target_namespace, schema.target_namespace.as_deref()) {
+            (Some(curr_ns), Some(root_ns)) if curr_ns != root_ns => {
+                format!("{{{curr_ns}}}{}", ct_state.name)
+            }
+            (Some(curr_ns), None) => format!("{{{curr_ns}}}{}", ct_state.name),
+            _ => ct_state.name,
+        };
+        schema.complex_types.insert(type_key, ct);
     }
 }
 
@@ -677,10 +752,14 @@ fn detect_xs_prefix(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
 }
 
 fn extract_schema_attrs(e: &quick_xml::events::BytesStart<'_>, schema: &mut Schema) {
-    if let Some(ns) = get_attr(e, "targetNamespace") {
+    if schema.target_namespace.is_none()
+        && let Some(ns) = get_attr(e, "targetNamespace")
+    {
         schema.target_namespace = Some(ns);
     }
-    if let Some(v) = get_attr(e, "version") {
+    if schema.version.is_none()
+        && let Some(v) = get_attr(e, "version")
+    {
         schema.version = Some(v);
     }
 }
@@ -710,12 +789,39 @@ fn parse_max_occurs(e: &quick_xml::events::BytesStart<'_>) -> MaxOccurs {
     }
 }
 
-fn resolve_type_ref(type_name: &str) -> String {
+fn extract_namespaces(e: &quick_xml::events::BytesStart<'_>) -> HashMap<String, String> {
+    let mut namespaces = HashMap::new();
+    for attr in e.attributes().flatten() {
+        let key = std::str::from_utf8(attr.key.as_ref()).unwrap_or("");
+        let value = std::str::from_utf8(&attr.value).unwrap_or("");
+        if let Some(prefix) = key.strip_prefix("xmlns:") {
+            namespaces.insert(prefix.to_owned(), value.to_owned());
+        } else if key == "xmlns" {
+            namespaces.insert(String::new(), value.to_owned());
+        }
+    }
+    namespaces
+}
+
+fn resolve_type_ref(
+    type_name: &str,
+    namespaces: &HashMap<String, String>,
+    target_namespace: Option<&str>,
+) -> String {
     if let Some((prefix, local)) = type_name.split_once(':') {
-        if prefix == "xs" || prefix == "xsd" {
+        if prefix == "xs"
+            || prefix == "xsd"
+            || namespaces.get(prefix).map(String::as_str) == Some(XS_NAMESPACE)
+        {
             format!("xs:{local}")
+        } else if let Some(uri) = namespaces.get(prefix) {
+            if Some(uri.as_str()) == target_namespace {
+                local.to_owned()
+            } else {
+                format!("{{{uri}}}{local}")
+            }
         } else {
-            local.to_owned()
+            type_name.to_owned()
         }
     } else {
         type_name.to_owned()
@@ -1272,6 +1378,61 @@ pub mod tests {
     }
 
     #[test]
+    fn parse_foreign_namespace_prefix_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+
+        fs::write(
+            dir.path().join("foreign.xsd"),
+            r#"<?xml version="1.0"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+           targetNamespace="http://example.com/foreign">
+  <xs:complexType name="HeaderType">
+    <xs:sequence>
+      <xs:element name="ForeignId" type="xs:string"/>
+    </xs:sequence>
+  </xs:complexType>
+</xs:schema>"#,
+        )
+        .unwrap();
+
+        let main = dir.path().join("main.xsd");
+        fs::write(
+            &main,
+            r#"<?xml version="1.0"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+           xmlns:ext="http://example.com/foreign"
+           targetNamespace="http://example.com/local">
+  <xs:include schemaLocation="foreign.xsd"/>
+  <xs:complexType name="HeaderType">
+    <xs:sequence>
+      <xs:element name="LocalId" type="xs:string"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:element name="LocalMsg" type="HeaderType"/>
+  <xs:element name="ForeignMsg" type="ext:HeaderType"/>
+</xs:schema>"#,
+        )
+        .unwrap();
+
+        let schema = parse(&main).unwrap();
+
+        assert_eq!(
+            schema.global_elements.get("LocalMsg").unwrap().type_name,
+            "HeaderType"
+        );
+        assert_eq!(
+            schema.global_elements.get("ForeignMsg").unwrap().type_name,
+            "{http://example.com/foreign}HeaderType"
+        );
+        assert!(schema.complex_types.contains_key("HeaderType"));
+        assert!(
+            schema
+                .complex_types
+                .contains_key("{http://example.com/foreign}HeaderType")
+        );
+    }
+
+    #[test]
     fn parse_abstract_type() {
         let schema = parse_xsd(
             r#"<?xml version="1.0"?>
@@ -1313,6 +1474,25 @@ pub mod tests {
     fn parse_error_missing_file() {
         let result = parse(Path::new("/nonexistent/schema.xsd"));
         assert!(matches!(result, Err(SchemaError::Io { .. })));
+    }
+
+    #[test]
+    fn parse_fails_when_facet_compilation_fails() {
+        let result = parse_xsd(
+            r#"<?xml version="1.0"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:simpleType name="BadPatternType">
+    <xs:restriction base="xs:string">
+      <xs:pattern value="[A-Z-[IO]]+"/>
+    </xs:restriction>
+  </xs:simpleType>
+</xs:schema>"#,
+        );
+
+        assert!(matches!(
+            result,
+            Err(SchemaError::FacetCompilation { message }) if message.contains("BadPatternType")
+        ));
     }
 
     // -- Verification test (real UCI v2.5 XSD) --

@@ -1,8 +1,8 @@
-# OMS Platform Design Document (PDD)
+# OMS Platform Description Document (PDD)
 
 ## 1. Introduction
 
-This Platform Design Document (PDD) defines the architecture and interfaces of **Sleet**, an Open Mission Systems (OMS) Platform infrastructure component. Sleet provides the Abstract Service Bus (ASB) and the Language-Agnostic Critical Abstraction Layer (LA-CAL) for OMS Mission Packages.
+This Platform Description Document (PDD) defines the architecture and interfaces of **Sleet**, an Open Mission Systems (OMS) Platform infrastructure component. Sleet provides the Abstract Service Bus (ASB) and the Language-Agnostic Critical Abstraction Layer (LA-CAL) for OMS Mission Packages.
 
 ## 2. Platform Architecture
 

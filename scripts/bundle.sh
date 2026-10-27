@@ -17,7 +17,9 @@ TAG="${2:?Usage: bundle.sh <runtime|devkit> <tag> <arch>}"
 ARCH="${3:?Usage: bundle.sh <runtime|devkit> <tag> <arch>}"
 COMMIT="${CI_COMMIT_SHA:-$(git rev-parse HEAD)}"
 PIPELINE_URL="${CI_PIPELINE_URL:-local}"
-REGISTRY="${CI_REGISTRY_IMAGE:-registry.gitlab.com/open-arsenal/ams-gra/hello-world-sk/infra/sleet}"
+CI_REGISTRY="${CI_REGISTRY:-registry.gitlab.com}"
+HELLO_WORLD_SK_NAMESPACE="${HELLO_WORLD_SK_NAMESPACE:-open-arsenal/ams-gra/hello-world-sk}"
+REGISTRY="${CI_REGISTRY_IMAGE:-${CI_REGISTRY}/${HELLO_WORLD_SK_NAMESPACE}/infra/sleet}"
 RUNTIME_IMAGE_REF="${REGISTRY}:${TAG}"
 BUILDER_IMAGE_REF="${REGISTRY}/builder:${TAG}"
 CREATED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -91,6 +93,36 @@ extract_rustdoc() {
   buildah rm "$container_id" >/dev/null 2>&1 || true
 }
 
+extract_licenses() {
+  if [[ -f "THIRD_PARTY_LICENSES.html" ]]; then
+    return 0
+  fi
+
+  echo "Extracting THIRD_PARTY_LICENSES.html from ${BUILDER_IMAGE_REF}..."
+  local container_id=""
+
+  if ! container_id=$(buildah from --arch="${ARCH}" "${BUILDER_IMAGE_REF}"); then
+    echo "ERROR: failed to create extraction container from ${BUILDER_IMAGE_REF}" >&2
+    exit 1
+  fi
+
+  if buildah run "$container_id" test -f /build/THIRD_PARTY_LICENSES.html 2>/dev/null; then
+    if ! buildah run "$container_id" cat /build/THIRD_PARTY_LICENSES.html > THIRD_PARTY_LICENSES.html; then
+      buildah rm "$container_id" >/dev/null 2>&1 || true
+      echo "ERROR: failed to extract /build/THIRD_PARTY_LICENSES.html from ${BUILDER_IMAGE_REF}" >&2
+      exit 1
+    fi
+  else
+    if ! buildah run "$container_id" sh -c 'cd /build && cargo about generate --config .cargo/about.toml .cargo/about.hbs' > THIRD_PARTY_LICENSES.html; then
+      buildah rm "$container_id" >/dev/null 2>&1 || true
+      echo "ERROR: failed to generate THIRD_PARTY_LICENSES.html from ${BUILDER_IMAGE_REF}" >&2
+      exit 1
+    fi
+  fi
+
+  buildah rm "$container_id" >/dev/null 2>&1 || true
+}
+
 read_runtime_label() {
   local label_name="$1"
   buildah inspect --type image --format "{{ index .Docker.Config.Labels \"${label_name}\" }}" "${RUNTIME_IMAGE_REF}"
@@ -145,6 +177,8 @@ chmod +x "${BUNDLE_DIR}/bin/${PROJECT}"
 # ── Assemble LICENSE/LICENSES/ and sboms/ directories ─────────────────────────
 mkdir -p "${BUNDLE_DIR}/LICENSES" "${BUNDLE_DIR}/sboms"
 
+extract_licenses
+
 # Required contract files
 require_file ports.json
 require_file LICENSE
@@ -181,6 +215,8 @@ if [[ "$VARIANT" == "devkit" ]]; then
 
   cp compose.dev.yaml "${BUNDLE_DIR}/compose.dev.yaml"
   set_compose_image "${BUNDLE_DIR}/compose.dev.yaml" "${BUILDER_IMAGE_REF}"
+  cp compose.build.yaml "${BUNDLE_DIR}/compose.build.yaml"
+  set_compose_image "${BUNDLE_DIR}/compose.build.yaml" "${RUNTIME_IMAGE_REF}"
 fi
 
 load_uci_provenance

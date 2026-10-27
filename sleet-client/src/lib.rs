@@ -4,7 +4,9 @@ use std::fmt;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
-use sleet_types::owp::{OwpError, ServerOp, parse_server, validate_identifier};
+use sleet_types::owp::{
+    OwpError, ServerOp, parse_server, validate_identifier, validate_message_name,
+};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -49,6 +51,7 @@ pub struct ReceivedMessage {
 }
 
 /// Represent errors that can occur while using [`CalClient`].
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum ClientError {
     /// Report malformed client inputs.
@@ -59,6 +62,8 @@ pub enum ClientError {
     ProtocolParse(sleet_types::owp::ParseError),
     /// Report unexpected operation sequencing.
     UnexpectedServerOp(String),
+    /// Report websocket opening handshake or subprotocol negotiation failures.
+    Handshake(String),
     /// Report a `-ERR` response from the server.
     Server {
         /// Carry the standardized OWP error code.
@@ -75,6 +80,7 @@ impl fmt::Display for ClientError {
             Self::Transport(err) => write!(f, "transport error: {err}"),
             Self::ProtocolParse(err) => write!(f, "protocol parse error: {err}"),
             Self::UnexpectedServerOp(op) => write!(f, "unexpected server operation: {op}"),
+            Self::Handshake(msg) => write!(f, "handshake error: {msg}"),
             Self::Server { error, details } => match details {
                 Some(details) => write!(f, "server error {error}: {details}"),
                 None => write!(f, "server error {error}"),
@@ -127,7 +133,7 @@ impl CalClient {
             .map_err(|e| ClientError::InvalidInput(e.to_string()))?;
         request.headers_mut().insert(
             "Sec-WebSocket-Protocol",
-            "owp".parse().map_err(
+            "owp, OWP".parse().map_err(
                 |e: tokio_tungstenite::tungstenite::http::header::InvalidHeaderValue| {
                     ClientError::InvalidInput(e.to_string())
                 },
@@ -139,8 +145,36 @@ impl CalClient {
             .max_frame_size(Some(options.max_frame_size))
             .max_write_buffer_size(options.max_write_buffer_size);
 
-        let (mut ws, _response) =
-            tokio_tungstenite::connect_async_with_config(request, Some(ws_config), false).await?;
+        let (mut ws, response) = match tokio_tungstenite::connect_async_with_config(
+            request,
+            Some(ws_config),
+            false,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(tokio_tungstenite::tungstenite::Error::Protocol(
+                tokio_tungstenite::tungstenite::error::ProtocolError::SecWebSocketSubProtocolError(
+                    sub_err,
+                ),
+            )) => {
+                return Err(ClientError::Handshake(format!(
+                    "server did not negotiate Sec-WebSocket-Protocol: owp ({sub_err})"
+                )));
+            }
+            Err(e) => return Err(ClientError::Transport(e)),
+        };
+
+        let negotiated = response
+            .headers()
+            .get(tokio_tungstenite::tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL)
+            .and_then(|val| val.to_str().ok());
+
+        if !negotiated.is_some_and(|p| p.trim().eq_ignore_ascii_case("owp")) {
+            return Err(ClientError::Handshake(
+                "server did not negotiate Sec-WebSocket-Protocol: owp".to_string(),
+            ));
+        }
 
         let init = serde_json::json!({
             "versions": options.versions,
@@ -175,6 +209,10 @@ impl CalClient {
     }
 
     /// Send a SUB operation and wait for status on verbose connections.
+    ///
+    /// `message_name` must be either an unqualified element identifier or a
+    /// Clark-notation namespaced element identifier (`{namespace}name`)
+    /// conforming to [`validate_message_name`].
     pub async fn subscribe(
         &mut self,
         sid: &str,
@@ -184,6 +222,11 @@ impl CalClient {
     ) -> Result<(), ClientError> {
         if !validate_identifier(sid) {
             return Err(ClientError::InvalidInput(format!("invalid sid '{sid}'")));
+        }
+        if !validate_message_name(message_name) {
+            return Err(ClientError::InvalidInput(format!(
+                "invalid message name '{message_name}'"
+            )));
         }
         if !validate_identifier(topic) {
             return Err(ClientError::InvalidInput(format!(
@@ -324,17 +367,24 @@ mod tests {
 
     const INFO_FRAME: &str = "INFO {\"version\":\"1.0\",\"server_id\":\"mock\",\"uuids\":{\"system\":\"s\",\"service\":\"v\"},\"system_label\":\"mock\"}";
 
-    async fn accept_owp(listener: TcpListener) -> WebSocketStream<tokio::net::TcpStream> {
+    async fn accept_with_subprotocol(
+        listener: TcpListener,
+        subprotocol: &'static str,
+    ) -> WebSocketStream<tokio::net::TcpStream> {
         let (stream, _) = listener.accept().await.expect("accept should succeed");
-        accept_hdr_async(stream, |_: &Request, mut response: Response| {
+        accept_hdr_async(stream, move |_: &Request, mut response: Response| {
             response.headers_mut().insert(
                 "Sec-WebSocket-Protocol",
-                "owp".parse().expect("valid owp header"),
+                subprotocol.parse().expect("valid header"),
             );
             Ok(response)
         })
         .await
         .expect("websocket handshake should succeed")
+    }
+
+    async fn accept_owp(listener: TcpListener) -> WebSocketStream<tokio::net::TcpStream> {
+        accept_with_subprotocol(listener, "owp").await
     }
 
     async fn spawn_mock_server() -> SocketAddr {
@@ -536,5 +586,133 @@ mod tests {
 
             assert!(matches!(result, Err(ClientError::InvalidInput(_))));
         });
+    }
+
+    #[tokio::test]
+    async fn connect_accepts_case_insensitive_subprotocol() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind should succeed");
+        let addr = listener.local_addr().expect("local addr should resolve");
+
+        tokio::spawn(async move {
+            let mut ws = accept_with_subprotocol(listener, "OWP").await;
+            if let Some(Ok(Message::Text(text))) = ws.next().await {
+                assert!(text.starts_with("INIT "));
+                ws.send(Message::Text("+OK".into()))
+                    .await
+                    .expect("send +OK should succeed");
+                ws.send(Message::Text(INFO_FRAME.into()))
+                    .await
+                    .expect("send INFO should succeed");
+            }
+        });
+
+        let result = CalClient::connect(&format!("ws://{addr}"), "svc").await;
+        assert!(
+            result.is_ok(),
+            "handshake with uppercase OWP must succeed: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_missing_subprotocol() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind should succeed");
+        let addr = listener.local_addr().expect("local addr should resolve");
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept should succeed");
+            accept_hdr_async(stream, |_: &Request, response: Response| Ok(response))
+                .await
+                .ok();
+        });
+
+        let result = CalClient::connect(&format!("ws://{addr}"), "svc").await;
+        assert!(matches!(
+            result,
+            Err(ClientError::Handshake(msg))
+                if msg.contains("Sec-WebSocket-Protocol")
+        ));
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_mismatched_subprotocol() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind should succeed");
+        let addr = listener.local_addr().expect("local addr should resolve");
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept should succeed");
+            accept_hdr_async(stream, |_: &Request, mut response: Response| {
+                response.headers_mut().insert(
+                    "Sec-WebSocket-Protocol",
+                    "other-protocol".parse().expect("valid header"),
+                );
+                Ok(response)
+            })
+            .await
+            .ok();
+        });
+
+        let result = CalClient::connect(&format!("ws://{addr}"), "svc").await;
+        assert!(matches!(
+            result,
+            Err(ClientError::Handshake(msg))
+                if msg.contains("Sec-WebSocket-Protocol")
+        ));
+    }
+
+    #[tokio::test]
+    async fn subscribe_accepts_namespaced_message_name() {
+        let addr = spawn_mock_server().await;
+        let mut client = CalClient::connect(&format!("ws://{addr}"), "svc")
+            .await
+            .expect("connect should succeed");
+
+        let result = client
+            .subscribe(
+                "s1",
+                "{uci.program.extension.gov}MyExtension",
+                "topic1",
+                None,
+            )
+            .await;
+        assert!(
+            result.is_ok(),
+            "subscribe should accept valid Clark-notation namespaced message_name"
+        );
+    }
+
+    #[test]
+    fn client_error_handshake_display() {
+        let err = ClientError::Handshake("protocol mismatch".to_string());
+        assert_eq!(err.to_string(), "handshake error: protocol mismatch");
+    }
+
+    #[tokio::test]
+    async fn subscribe_rejects_invalid_message_name() {
+        let addr = spawn_mock_server().await;
+        let mut client = CalClient::connect(&format!("ws://{addr}"), "svc")
+            .await
+            .expect("connect should succeed");
+
+        let err = client
+            .subscribe("s1", "Invalid Message Name", "topic1", None)
+            .await
+            .expect_err("subscribe should reject spaces in message_name");
+        assert!(
+            matches!(err, ClientError::InvalidInput(msg) if msg.contains("invalid message name"))
+        );
+
+        let err = client
+            .subscribe("s1", "", "topic1", None)
+            .await
+            .expect_err("subscribe should reject empty message_name");
+        assert!(
+            matches!(err, ClientError::InvalidInput(msg) if msg.contains("invalid message name"))
+        );
     }
 }

@@ -10,6 +10,15 @@ The UCI schema is publicly available at:
 https://gitlab.com/open-arsenal/uci/standard
 ```
 
+The Makefile and Containerfile parameterize the upstream repository URL via `CI_SERVER_FQDN` (default `gitlab.com`) and `OPEN_ARSENAL_NAMESPACE` (default `open-arsenal`):
+
+| Variable | Default |
+|---|---|
+| `CI_SERVER_FQDN` | `gitlab.com` |
+| `OPEN_ARSENAL_NAMESPACE` | `open-arsenal` |
+| `UCI_REPO` | `https://$(CI_SERVER_FQDN)/$(OPEN_ARSENAL_NAMESPACE)/uci/standard.git` |
+| `UCI_REF` | `73a286fc4b881d9f328dbd64148525606a92c33a` |
+
 Sleet pins the UCI repository revision used for builds and local schema fetches:
 
 ```
@@ -46,7 +55,9 @@ make fetch-spec SPEC_VERSION=003.0.0
 ### Manual fetch
 
 ```bash
-UCI_REPO=https://gitlab.com/open-arsenal/uci/standard.git
+CI_SERVER_FQDN="${CI_SERVER_FQDN:-gitlab.com}"
+OPEN_ARSENAL_NAMESPACE="${OPEN_ARSENAL_NAMESPACE:-open-arsenal}"
+UCI_REPO="https://${CI_SERVER_FQDN}/${OPEN_ARSENAL_NAMESPACE}/uci/standard.git"
 UCI_REF=73a286fc4b881d9f328dbd64148525606a92c33a
 rm -rf /tmp/uci
 mkdir -p /tmp/uci
@@ -67,7 +78,9 @@ When a new UCI version is released (e.g., v3.0):
 1. **Choose and fetch the upstream UCI revision:**
 
    ```bash
-   UCI_REPO=https://gitlab.com/open-arsenal/uci/standard.git
+   CI_SERVER_FQDN="${CI_SERVER_FQDN:-gitlab.com}"
+OPEN_ARSENAL_NAMESPACE="${OPEN_ARSENAL_NAMESPACE:-open-arsenal}"
+UCI_REPO="https://${CI_SERVER_FQDN}/${OPEN_ARSENAL_NAMESPACE}/uci/standard.git"
    UCI_REF=<new-upstream-commit-sha>
    rm -rf /tmp/uci
    mkdir -p /tmp/uci
