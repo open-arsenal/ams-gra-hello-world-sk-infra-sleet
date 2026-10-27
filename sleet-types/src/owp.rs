@@ -17,6 +17,33 @@ pub fn validate_identifier(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
 }
 
+/// Validate that a message name matches the OWP message name grammar.
+///
+/// Under OMS v2.5 OMSC-SPC-013 Rev B §5.1.1.1.3.3, a message name is either:
+/// - An unqualified element name matching [`validate_identifier`] (`^[A-Za-z0-9_\-.]+$`).
+/// - A Clark-notation namespaced element (`{namespace}name`), where the namespace inside
+///   braces is non-empty and contains no whitespace, control characters, or braces,
+///   and the trailing element name is non-empty and matches [`validate_identifier`].
+#[must_use]
+pub fn validate_message_name(s: &str) -> bool {
+    if !s.starts_with('{') {
+        return validate_identifier(s);
+    }
+
+    let Some(close_idx) = s.find('}') else {
+        return false;
+    };
+
+    let namespace = &s[1..close_idx];
+    let element_name = &s[close_idx + 1..];
+
+    !namespace.is_empty()
+        && !namespace
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'{' || b == b'}')
+        && validate_identifier(element_name)
+}
+
 /// Represent OWP error types defined by OMSC-SPC-013.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -830,6 +857,47 @@ mod tests {
             }
             other => panic!("expected Sub, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn validate_message_name_grammar() {
+        // Valid unqualified identifiers
+        assert!(validate_message_name("AccessAssessment"));
+        assert!(validate_message_name("Msg-1"));
+        assert!(validate_message_name("My_Message.v2"));
+        assert!(validate_message_name("a"));
+        assert!(validate_message_name("123"));
+
+        // Valid Clark-notation namespaced identifiers
+        assert!(validate_message_name(
+            "{uci.program.extension.gov}MyExtension"
+        ));
+        assert!(validate_message_name(
+            "{http://example.com/ns}CustomMessage"
+        ));
+        assert!(validate_message_name("{urn:us:af:program}Entity"));
+        assert!(validate_message_name("{a}b"));
+
+        // Invalid unqualified inputs
+        assert!(!validate_message_name(""));
+        assert!(!validate_message_name("Invalid Message Name"));
+        assert!(!validate_message_name("tab\there"));
+        assert!(!validate_message_name("new\nline"));
+        assert!(!validate_message_name("bad!name"));
+        assert!(!validate_message_name("colon:bad"));
+        assert!(!validate_message_name("slash/bad"));
+
+        // Invalid Clark-notation inputs
+        assert!(!validate_message_name("{}"));
+        assert!(!validate_message_name("{ns}"));
+        assert!(!validate_message_name("{}Element"));
+        assert!(!validate_message_name("{ns with space}Element"));
+        assert!(!validate_message_name("{ns}Element with space"));
+        assert!(!validate_message_name("{unclosed"));
+        assert!(!validate_message_name("unopened}"));
+        assert!(!validate_message_name("{ns}{extra}Element"));
+        assert!(!validate_message_name("{ns\tbad}Element"));
+        assert!(!validate_message_name("{ns\nbad}Element"));
     }
 
     // ── UNSUB parsing ─────────────────────────────────────────────────────

@@ -45,6 +45,14 @@ pub struct CompiledFacets {
     pub min_exclusive: Option<f64>,
     /// Upper exclusive numeric bound from `xs:maxExclusive`.
     pub max_exclusive: Option<f64>,
+    /// Exact lower inclusive integer bound from `xs:minInclusive`.
+    pub min_inclusive_int: Option<i128>,
+    /// Exact upper inclusive integer bound from `xs:maxInclusive`.
+    pub max_inclusive_int: Option<i128>,
+    /// Exact lower exclusive integer bound from `xs:minExclusive`.
+    pub min_exclusive_int: Option<i128>,
+    /// Exact upper exclusive integer bound from `xs:maxExclusive`.
+    pub max_exclusive_int: Option<i128>,
     /// Minimum lexical length from `xs:minLength`.
     pub min_length: Option<u32>,
     /// Maximum lexical length from `xs:maxLength`.
@@ -71,6 +79,10 @@ impl CompiledFacets {
             max_inclusive: None,
             min_exclusive: None,
             max_exclusive: None,
+            min_inclusive_int: None,
+            max_inclusive_int: None,
+            min_exclusive_int: None,
+            max_exclusive_int: None,
             min_length: None,
             max_length: None,
             length: None,
@@ -131,6 +143,7 @@ impl CompiledFacets {
                     }
                 }
                 Facet::MinInclusive(value) => {
+                    compiled.min_inclusive_int = value.parse::<i128>().ok();
                     parse_f64(
                         "minInclusive",
                         value,
@@ -139,6 +152,7 @@ impl CompiledFacets {
                     );
                 }
                 Facet::MaxInclusive(value) => {
+                    compiled.max_inclusive_int = value.parse::<i128>().ok();
                     parse_f64(
                         "maxInclusive",
                         value,
@@ -147,6 +161,7 @@ impl CompiledFacets {
                     );
                 }
                 Facet::MinExclusive(value) => {
+                    compiled.min_exclusive_int = value.parse::<i128>().ok();
                     parse_f64(
                         "minExclusive",
                         value,
@@ -155,6 +170,7 @@ impl CompiledFacets {
                     );
                 }
                 Facet::MaxExclusive(value) => {
+                    compiled.max_exclusive_int = value.parse::<i128>().ok();
                     parse_f64(
                         "maxExclusive",
                         value,
@@ -181,6 +197,10 @@ impl CompiledFacets {
             || self.max_inclusive.is_some()
             || self.min_exclusive.is_some()
             || self.max_exclusive.is_some()
+            || self.min_inclusive_int.is_some()
+            || self.max_inclusive_int.is_some()
+            || self.min_exclusive_int.is_some()
+            || self.max_exclusive_int.is_some()
             || self.min_length.is_some()
             || self.max_length.is_some()
             || self.length.is_some()
@@ -264,66 +284,173 @@ impl CompiledFacets {
             });
         }
 
-        let is_numeric_value = value.as_f64().is_some();
-        if is_numeric_value && !is_special_float_literal(&lexical) {
-            if let Some(number) = value.as_f64() {
-                if let Some(min) = self.min_inclusive
-                    && number < min
-                {
+        if is_special_float_literal(&lexical) {
+            if lexical == "NaN" {
+                if let Some(min) = self.min_inclusive {
                     return Err(FacetViolation {
                         facet: "minInclusive".to_owned(),
-                        detail: format!("value {number} < {min}"),
+                        detail: format!("value 'NaN' cannot satisfy minInclusive {min}"),
                         path: path.to_owned(),
                     });
                 }
+                if let Some(max) = self.max_inclusive {
+                    return Err(FacetViolation {
+                        facet: "maxInclusive".to_owned(),
+                        detail: format!("value 'NaN' cannot satisfy maxInclusive {max}"),
+                        path: path.to_owned(),
+                    });
+                }
+                if let Some(min) = self.min_exclusive {
+                    return Err(FacetViolation {
+                        facet: "minExclusive".to_owned(),
+                        detail: format!("value 'NaN' cannot satisfy minExclusive {min}"),
+                        path: path.to_owned(),
+                    });
+                }
+                if let Some(max) = self.max_exclusive {
+                    return Err(FacetViolation {
+                        facet: "maxExclusive".to_owned(),
+                        detail: format!("value 'NaN' cannot satisfy maxExclusive {max}"),
+                        path: path.to_owned(),
+                    });
+                }
+            } else if lexical == "Infinity" {
                 if let Some(max) = self.max_inclusive
-                    && number > max
+                    && max.is_finite()
                 {
                     return Err(FacetViolation {
                         facet: "maxInclusive".to_owned(),
-                        detail: format!("value {number} > {max}"),
+                        detail: format!("value 'Infinity' > {max}"),
                         path: path.to_owned(),
                     });
                 }
-                if let Some(min) = self.min_exclusive
-                    && number <= min
-                {
-                    return Err(FacetViolation {
-                        facet: "minExclusive".to_owned(),
-                        detail: format!("value {number} <= {min}"),
-                        path: path.to_owned(),
-                    });
-                }
-                if let Some(max) = self.max_exclusive
-                    && number >= max
-                {
+                if let Some(max) = self.max_exclusive {
                     return Err(FacetViolation {
                         facet: "maxExclusive".to_owned(),
-                        detail: format!("value {number} >= {max}"),
+                        detail: format!("value 'Infinity' >= {max}"),
+                        path: path.to_owned(),
+                    });
+                }
+            } else if lexical == "-Infinity" {
+                if let Some(min) = self.min_inclusive
+                    && min.is_finite()
+                {
+                    return Err(FacetViolation {
+                        facet: "minInclusive".to_owned(),
+                        detail: format!("value '-Infinity' < {min}"),
+                        path: path.to_owned(),
+                    });
+                }
+                if let Some(min) = self.min_exclusive {
+                    return Err(FacetViolation {
+                        facet: "minExclusive".to_owned(),
+                        detail: format!("value '-Infinity' <= {min}"),
                         path: path.to_owned(),
                     });
                 }
             }
+            return Ok(());
+        }
 
-            if let Some((total_digits, fraction_digits)) = parse_digit_counts(&lexical) {
-                if let Some(max_total) = self.total_digits
-                    && total_digits > max_total
-                {
-                    return Err(FacetViolation {
-                        facet: "totalDigits".to_owned(),
-                        detail: format!("total digits {total_digits} > {max_total}"),
-                        path: path.to_owned(),
-                    });
-                }
-                if let Some(max_fraction) = self.fraction_digits
-                    && fraction_digits > max_fraction
-                {
-                    return Err(FacetViolation {
-                        facet: "fractionDigits".to_owned(),
-                        detail: format!("fraction digits {fraction_digits} > {max_fraction}"),
-                        path: path.to_owned(),
-                    });
-                }
+        let int_value = value.as_number().and_then(|n| {
+            n.as_i64()
+                .map(i128::from)
+                .or_else(|| n.as_u64().map(i128::from))
+        });
+        let float_value = value.as_f64();
+
+        if let (Some(val), Some(min)) = (int_value, self.min_inclusive_int) {
+            if val < min {
+                return Err(FacetViolation {
+                    facet: "minInclusive".to_owned(),
+                    detail: format!("value {val} < {min}"),
+                    path: path.to_owned(),
+                });
+            }
+        } else if let (Some(number), Some(min)) = (float_value, self.min_inclusive)
+            && number < min
+        {
+            return Err(FacetViolation {
+                facet: "minInclusive".to_owned(),
+                detail: format!("value {number} < {min}"),
+                path: path.to_owned(),
+            });
+        }
+
+        if let (Some(val), Some(max)) = (int_value, self.max_inclusive_int) {
+            if val > max {
+                return Err(FacetViolation {
+                    facet: "maxInclusive".to_owned(),
+                    detail: format!("value {val} > {max}"),
+                    path: path.to_owned(),
+                });
+            }
+        } else if let (Some(number), Some(max)) = (float_value, self.max_inclusive)
+            && number > max
+        {
+            return Err(FacetViolation {
+                facet: "maxInclusive".to_owned(),
+                detail: format!("value {number} > {max}"),
+                path: path.to_owned(),
+            });
+        }
+
+        if let (Some(val), Some(min)) = (int_value, self.min_exclusive_int) {
+            if val <= min {
+                return Err(FacetViolation {
+                    facet: "minExclusive".to_owned(),
+                    detail: format!("value {val} <= {min}"),
+                    path: path.to_owned(),
+                });
+            }
+        } else if let (Some(number), Some(min)) = (float_value, self.min_exclusive)
+            && number <= min
+        {
+            return Err(FacetViolation {
+                facet: "minExclusive".to_owned(),
+                detail: format!("value {number} <= {min}"),
+                path: path.to_owned(),
+            });
+        }
+
+        if let (Some(val), Some(max)) = (int_value, self.max_exclusive_int) {
+            if val >= max {
+                return Err(FacetViolation {
+                    facet: "maxExclusive".to_owned(),
+                    detail: format!("value {val} >= {max}"),
+                    path: path.to_owned(),
+                });
+            }
+        } else if let (Some(number), Some(max)) = (float_value, self.max_exclusive)
+            && number >= max
+        {
+            return Err(FacetViolation {
+                facet: "maxExclusive".to_owned(),
+                detail: format!("value {number} >= {max}"),
+                path: path.to_owned(),
+            });
+        }
+
+        if (float_value.is_some() || int_value.is_some())
+            && let Some((total_digits, fraction_digits)) = parse_digit_counts(&lexical)
+        {
+            if let Some(max_total) = self.total_digits
+                && total_digits > max_total
+            {
+                return Err(FacetViolation {
+                    facet: "totalDigits".to_owned(),
+                    detail: format!("total digits {total_digits} > {max_total}"),
+                    path: path.to_owned(),
+                });
+            }
+            if let Some(max_fraction) = self.fraction_digits
+                && fraction_digits > max_fraction
+            {
+                return Err(FacetViolation {
+                    facet: "fractionDigits".to_owned(),
+                    detail: format!("fraction digits {fraction_digits} > {max_fraction}"),
+                    path: path.to_owned(),
+                });
             }
         }
 
@@ -650,12 +777,190 @@ mod tests {
     }
 
     #[test]
-    fn special_float_literals_skip_numeric_range_checks() {
+    fn special_float_literals_evaluated_against_range_facets() {
+        let (bounded, _) = CompiledFacets::compile(&[
+            Facet::MinInclusive("0.0".to_owned()),
+            Facet::MaxInclusive("1.0".to_owned()),
+        ]);
+
+        // NaN fails bounded interval
+        assert!(bounded.validate(&json!("NaN"), "xs:float", "root").is_err());
+        // Infinity exceeds maxInclusive 1.0
+        assert!(
+            bounded
+                .validate(&json!("Infinity"), "xs:float", "root")
+                .is_err()
+        );
+        // -Infinity falls below minInclusive 0.0
+        assert!(
+            bounded
+                .validate(&json!("-Infinity"), "xs:float", "root")
+                .is_err()
+        );
+        // Valid in-range float succeeds
+        assert!(bounded.validate(&json!(0.5), "xs:float", "root").is_ok());
+
+        // Unbounded float type permits special literals
+        let (unbounded, _) = CompiledFacets::compile(&[]);
+        assert!(
+            unbounded
+                .validate(&json!("NaN"), "xs:float", "root")
+                .is_ok()
+        );
+        assert!(
+            unbounded
+                .validate(&json!("Infinity"), "xs:float", "root")
+                .is_ok()
+        );
+        assert!(
+            unbounded
+                .validate(&json!("-Infinity"), "xs:float", "root")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn integer_range_preserves_64bit_precision() {
+        // minInclusive = 2^53 + 1 = 9007199254740993
+        let (compiled, _) =
+            CompiledFacets::compile(&[Facet::MinInclusive("9007199254740993".to_owned())]);
+
+        // 9007199254740992 < 9007199254740993 must be rejected
+        let res_below = compiled.validate(&json!(9_007_199_254_740_992_i64), "xs:long", "root");
+        assert!(
+            res_below.is_err(),
+            "9007199254740992 should be rejected by minInclusive=9007199254740993"
+        );
+
+        // 9007199254740993 == 9007199254740993 must be accepted
+        let res_exact = compiled.validate(&json!(9_007_199_254_740_993_i64), "xs:long", "root");
+        assert!(
+            res_exact.is_ok(),
+            "9007199254740993 should be accepted by minInclusive=9007199254740993"
+        );
+
+        // 9007199254740994 > 9007199254740993 must be accepted
+        let res_above = compiled.validate(&json!(9_007_199_254_740_994_i64), "xs:long", "root");
+        assert!(
+            res_above.is_ok(),
+            "9007199254740994 should be accepted by minInclusive=9007199254740993"
+        );
+    }
+
+    #[test]
+    fn special_float_literals_with_infinite_bounds() {
+        let (max_inf, _) = CompiledFacets::compile(&[Facet::MaxInclusive("Infinity".to_owned())]);
+        assert!(
+            max_inf
+                .validate(&json!("Infinity"), "xs:float", "root")
+                .is_ok(),
+            "Infinity should satisfy maxInclusive='Infinity'"
+        );
+
+        let (min_neg_inf, _) =
+            CompiledFacets::compile(&[Facet::MinInclusive("-Infinity".to_owned())]);
+        assert!(
+            min_neg_inf
+                .validate(&json!("-Infinity"), "xs:float", "root")
+                .is_ok(),
+            "-Infinity should satisfy minInclusive='-Infinity'"
+        );
+
+        let (max_excl_inf, _) =
+            CompiledFacets::compile(&[Facet::MaxExclusive("Infinity".to_owned())]);
+        assert!(
+            max_excl_inf
+                .validate(&json!("Infinity"), "xs:float", "root")
+                .is_err(),
+            "Infinity should violate maxExclusive='Infinity'"
+        );
+
+        let (min_excl_neg_inf, _) =
+            CompiledFacets::compile(&[Facet::MinExclusive("-Infinity".to_owned())]);
+        assert!(
+            min_excl_neg_inf
+                .validate(&json!("-Infinity"), "xs:float", "root")
+                .is_err(),
+            "-Infinity should violate minExclusive='-Infinity'"
+        );
+    }
+
+    #[test]
+    fn mixed_float_and_integer_bounds_with_integer_and_float_inputs() {
         let (compiled, _) = CompiledFacets::compile(&[
-            Facet::MinInclusive("0".to_owned()),
+            Facet::MinInclusive("0.5".to_owned()),
             Facet::MaxInclusive("10".to_owned()),
         ]);
 
-        assert!(compiled.validate(&json!("NaN"), "xs:float", "root").is_ok());
+        assert!(
+            compiled.validate(&json!(0), "xs:double", "root").is_err(),
+            "0 should fail minInclusive=0.5"
+        );
+        assert!(
+            compiled.validate(&json!(1), "xs:double", "root").is_ok(),
+            "1 should satisfy [0.5, 10]"
+        );
+        assert!(
+            compiled.validate(&json!(10), "xs:double", "root").is_ok(),
+            "10 should satisfy [0.5, 10]"
+        );
+        assert!(
+            compiled.validate(&json!(11), "xs:double", "root").is_err(),
+            "11 should fail maxInclusive=10"
+        );
+        assert!(
+            compiled.validate(&json!(0.4), "xs:double", "root").is_err(),
+            "0.4 should fail minInclusive=0.5"
+        );
+        assert!(
+            compiled
+                .validate(&json!(10.1), "xs:double", "root")
+                .is_err(),
+            "10.1 should fail maxInclusive=10"
+        );
+
+        let (compiled2, _) = CompiledFacets::compile(&[
+            Facet::MinInclusive("0".to_owned()),
+            Facet::MaxInclusive("1.5".to_owned()),
+        ]);
+
+        assert!(
+            compiled2.validate(&json!(-1), "xs:double", "root").is_err(),
+            "-1 should fail minInclusive=0"
+        );
+        assert!(
+            compiled2.validate(&json!(0), "xs:double", "root").is_ok(),
+            "0 should satisfy [0, 1.5]"
+        );
+        assert!(
+            compiled2.validate(&json!(1), "xs:double", "root").is_ok(),
+            "1 should satisfy [0, 1.5]"
+        );
+        assert!(
+            compiled2.validate(&json!(2), "xs:double", "root").is_err(),
+            "2 should fail maxInclusive=1.5"
+        );
+
+        let (compiled3, _) = CompiledFacets::compile(&[
+            Facet::MinInclusive("0.0".to_owned()),
+            Facet::MaxInclusive("1".to_owned()),
+        ]);
+
+        assert!(
+            compiled3.validate(&json!(-5), "xs:double", "root").is_err(),
+            "-5 should fail minInclusive=0.0"
+        );
+        assert!(
+            compiled3.validate(&json!(0), "xs:double", "root").is_ok(),
+            "0 should satisfy [0.0, 1]"
+        );
+        assert!(
+            compiled3.validate(&json!(1), "xs:double", "root").is_ok(),
+            "1 should satisfy [0.0, 1]"
+        );
+        assert!(
+            compiled3.validate(&json!(2), "xs:double", "root").is_err(),
+            "2 should fail maxInclusive=1"
+        );
     }
 }

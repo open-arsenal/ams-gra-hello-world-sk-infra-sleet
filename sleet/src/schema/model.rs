@@ -395,7 +395,13 @@ impl Schema {
     }
 
     /// Compile all effective facets for named user-defined simple types.
-    pub fn compile_facets(&mut self) {
+    ///
+    /// Precompiled facets are cached in [`compiled_facets`](Self::compiled_facets)
+    /// keyed by simple type name.
+    ///
+    /// # Errors
+    /// Returns an error message if any declared facet constraint fails compilation.
+    pub fn compile_facets(&mut self) -> Result<(), String> {
         self.compiled_facets.clear();
 
         let simple_type_names: Vec<String> = self
@@ -411,15 +417,17 @@ impl Schema {
                 continue;
             }
 
-            let (compiled, warnings) = CompiledFacets::compile(&chain);
-            for warning in warnings {
-                tracing::warn!(type_name = %name, warning = %warning, "facet compile warning");
+            let (compiled, errors) = CompiledFacets::compile(&chain);
+            if let Some(err) = errors.into_iter().next() {
+                return Err(format!("failed to compile facets for type '{name}': {err}"));
             }
 
             if compiled.has_constraints() {
                 self.compiled_facets.insert(name, compiled);
             }
         }
+
+        Ok(())
     }
 
     /// Resolve extension inheritance into a flat list of element names.
@@ -779,5 +787,43 @@ mod tests {
         let schema = test_schema();
         assert!(schema.complex_types.get("AbstractBase").unwrap().abstract_);
         assert!(!schema.complex_types.get("BaseType").unwrap().abstract_);
+    }
+
+    #[test]
+    fn compile_facets_fails_on_uncompilable_pattern() {
+        let mut schema = Schema::new();
+        schema.simple_types.insert(
+            "BadPatternType".to_owned(),
+            SimpleType {
+                name: Some("BadPatternType".to_owned()),
+                restriction: Restriction {
+                    base: "xs:string".to_owned(),
+                    facets: vec![Facet::Pattern("[A-Z-[IO]]+".to_owned())],
+                },
+            },
+        );
+
+        let result = schema.compile_facets();
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("BadPatternType"));
+    }
+
+    #[test]
+    fn compile_facets_fails_on_invalid_regex_syntax() {
+        let mut schema = Schema::new();
+        schema.simple_types.insert(
+            "InvalidRegexType".to_owned(),
+            SimpleType {
+                name: Some("InvalidRegexType".to_owned()),
+                restriction: Restriction {
+                    base: "xs:string".to_owned(),
+                    facets: vec![Facet::Pattern("[unclosed-bracket".to_owned())],
+                },
+            },
+        );
+
+        let result = schema.compile_facets();
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("InvalidRegexType"));
     }
 }

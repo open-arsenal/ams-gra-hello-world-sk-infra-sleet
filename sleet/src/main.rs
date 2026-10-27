@@ -266,7 +266,9 @@ fn flatten_admin_result(
 ///
 /// This avoids spinning up the Tokio runtime or initializing complex
 /// dependencies just to check container health. Returns `Ok` if a 200 is
-/// received, otherwise returns an error description.
+/// received, otherwise returns an error description. The response reader
+/// is clamped to at most 1024 bytes using `std::io::Read::take` to prevent
+/// unbounded memory growth on oversized or streaming responses.
 fn run_health_check(port: u16) -> Result<(), String> {
     use std::io::{Read, Write};
     use std::net::TcpStream;
@@ -287,6 +289,7 @@ fn run_health_check(port: u16) -> Result<(), String> {
 
     let mut response = String::new();
     stream
+        .take(1024)
         .read_to_string(&mut response)
         .map_err(|e| format!("read failed: {e}"))?;
 
@@ -627,5 +630,86 @@ mod tests {
 
         let err = super::run_health_check(port).expect_err("read should timeout");
         assert!(err.contains("read failed"));
+    }
+
+    #[test]
+    fn run_health_check_success() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut req = [0u8; 256];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+            }
+        });
+
+        super::run_health_check(port).expect("healthy 200 response should succeed");
+    }
+
+    #[test]
+    fn run_health_check_oversized_success() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut req = [0u8; 256];
+                let _ = stream.read(&mut req);
+                let mut data = Vec::with_capacity(3000);
+                data.extend_from_slice(b"HTTP/1.1 200 OK\r\nHeader: ");
+                data.resize(3000, b'x');
+                let _ = stream.write_all(&data);
+            }
+        });
+
+        super::run_health_check(port).expect("oversized 200 response should succeed");
+    }
+
+    #[test]
+    fn run_health_check_unhealthy_status() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut req = [0u8; 256];
+                let _ = stream.read(&mut req);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+
+        let err = super::run_health_check(port).expect_err("503 response should fail");
+        assert!(err.contains("HTTP/1.1 503 Service Unavailable"));
+    }
+
+    #[test]
+    fn run_health_check_oversized_unhealthy() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut req = [0u8; 256];
+                let _ = stream.read(&mut req);
+                let mut data = Vec::with_capacity(3000);
+                data.extend_from_slice(b"HTTP/1.1 500 Internal Server Error ");
+                data.resize(3000, b'x');
+                let _ = stream.write_all(&data);
+            }
+        });
+
+        let err = super::run_health_check(port).expect_err("500 response should fail");
+        assert!(err.contains("HTTP/1.1 500 Internal Server Error"));
+        assert!(
+            err.len() <= 20 + 1024,
+            "error message must be clamped to the 1024-byte limit"
+        );
     }
 }
