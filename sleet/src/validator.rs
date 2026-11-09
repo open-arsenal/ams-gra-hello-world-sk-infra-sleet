@@ -2035,4 +2035,167 @@ mod tests {
         });
         assert!(validate_oms_json(&schema, &valid).is_ok());
     }
+
+    /// Parse a small schema with hexBinary restrictions through the production
+    /// parser so facet compilation and caching behave as they do at runtime.
+    fn hex_binary_schema() -> Schema {
+        crate::schema::parser::tests::parse_xsd(
+            r#"<?xml version="1.0"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:simpleType name="Sha256HashType">
+    <xs:restriction base="xs:hexBinary">
+      <xs:length value="32"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="BoundedBlobType">
+    <xs:restriction base="xs:hexBinary">
+      <xs:minLength value="2"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="SmallBlobType">
+    <xs:restriction base="BoundedBlobType">
+      <xs:maxLength value="4"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="SmallBlobAliasType">
+    <xs:restriction base="SmallBlobType"/>
+  </xs:simpleType>
+  <xs:complexType name="HashEnvelopeType">
+    <xs:sequence>
+      <xs:element name="Hash" type="Sha256HashType"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="BinaryMessageType">
+    <xs:sequence>
+      <xs:element name="Hash" type="Sha256HashType" minOccurs="0"/>
+      <xs:element name="Blob" type="SmallBlobType" minOccurs="0"/>
+      <xs:element name="BlobAlias" type="SmallBlobAliasType" minOccurs="0"/>
+      <xs:element name="Envelope" type="HashEnvelopeType" minOccurs="0"/>
+      <xs:element name="Tag" minOccurs="0">
+        <xs:simpleType>
+          <xs:restriction base="xs:hexBinary">
+            <xs:length value="2"/>
+          </xs:restriction>
+        </xs:simpleType>
+      </xs:element>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:element name="BinaryMessage" type="BinaryMessageType"/>
+</xs:schema>"#,
+        )
+        .expect("hexBinary fixture should parse")
+    }
+
+    fn facet_failure(err: &ValidationError) -> (&str, &str) {
+        match err {
+            ValidationError::FacetViolation { path, facet, .. } => (path.as_str(), facet.as_str()),
+            other => panic!("expected facet violation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hex_binary_exact_length_counts_octets_end_to_end() {
+        let schema = hex_binary_schema();
+
+        for hash in ["00".repeat(32), "ff".repeat(32), "aB".repeat(32)] {
+            let value = json!({ "BinaryMessage": { "Hash": hash } });
+            assert_eq!(
+                validate_oms_json(&schema, &value)
+                    .expect("32 octets should satisfy length=32")
+                    .message_name,
+                "BinaryMessage"
+            );
+        }
+
+        for hash in ["AB".repeat(16), "AB".repeat(31), "AB".repeat(33)] {
+            let value = json!({ "BinaryMessage": { "Hash": hash } });
+            let err = validate_oms_json(&schema, &value).expect_err("octet count mismatch");
+            assert_eq!(facet_failure(&err), ("BinaryMessage.Hash", "length"));
+        }
+    }
+
+    #[test]
+    fn hex_binary_inherited_min_max_length_count_octets_end_to_end() {
+        let schema = hex_binary_schema();
+
+        for (field, blob, expected) in [
+            ("Blob", "AB", Some("minLength")),
+            ("Blob", "ABCD", None),
+            ("Blob", "DEADBEEF", None),
+            ("Blob", "DEADBEEF00", Some("maxLength")),
+            ("BlobAlias", "AB", Some("minLength")),
+            ("BlobAlias", "ABCD", None),
+            ("BlobAlias", "DEADBEEF", None),
+            ("BlobAlias", "DEADBEEF00", Some("maxLength")),
+        ] {
+            let value = json!({ "BinaryMessage": { field: blob } });
+            let result = validate_oms_json(&schema, &value);
+            match expected {
+                None => assert!(result.is_ok(), "{field}={blob} should be accepted"),
+                Some(facet) => {
+                    let err = result.expect_err("octet bound violated");
+                    assert_eq!(
+                        facet_failure(&err),
+                        (format!("BinaryMessage.{field}").as_str(), facet),
+                        "{field}={blob}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hex_binary_nested_field_reports_member_path() {
+        let schema = hex_binary_schema();
+
+        let valid = json!({ "BinaryMessage": { "Envelope": { "Hash": "0A".repeat(32) } } });
+        assert!(validate_oms_json(&schema, &valid).is_ok());
+
+        let short = json!({ "BinaryMessage": { "Envelope": { "Hash": "0A".repeat(16) } } });
+        let err = validate_oms_json(&schema, &short).expect_err("16 octets violate length=32");
+        assert_eq!(
+            facet_failure(&err),
+            ("BinaryMessage.Envelope.Hash", "length")
+        );
+    }
+
+    #[test]
+    fn hex_binary_anonymous_restriction_counts_octets() {
+        let schema = hex_binary_schema();
+
+        let valid = json!({ "BinaryMessage": { "Tag": "BEEF" } });
+        assert!(validate_oms_json(&schema, &valid).is_ok());
+
+        for tag in ["BE", "BEEF00"] {
+            let value = json!({ "BinaryMessage": { "Tag": tag } });
+            let err = validate_oms_json(&schema, &value).expect_err("octet count mismatch");
+            assert_eq!(facet_failure(&err), ("BinaryMessage.Tag", "length"));
+        }
+    }
+
+    #[test]
+    fn constrained_hex_binary_still_rejects_malformed_input_before_facets() {
+        let schema = hex_binary_schema();
+
+        let not_hex = "ZZ".repeat(32);
+        for malformed in ["ABC", not_hex.as_str(), "0g"] {
+            let value = json!({ "BinaryMessage": { "Hash": malformed } });
+            let err = validate_oms_json(&schema, &value).expect_err("malformed hexBinary");
+            assert_eq!(
+                facet_failure(&err),
+                ("BinaryMessage.Hash", "lexicalRepresentation")
+            );
+        }
+
+        let value = json!({ "BinaryMessage": { "Hash": 32 } });
+        let err = validate_oms_json(&schema, &value).expect_err("non-string hexBinary");
+        assert!(matches!(
+            err,
+            ValidationError::TypeMismatch {
+                ref path,
+                expected: "string",
+                found: "number",
+            } if path == "BinaryMessage.Hash"
+        ));
+    }
 }
