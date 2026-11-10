@@ -195,11 +195,11 @@ See [docs/architecture.md](docs/architecture.md) for internals and [docs/contrac
 - [docs/decisions.md](docs/decisions.md)
 - [docs/la-cal-harness-integration.md](docs/la-cal-harness-integration.md)
 - [docs/schema-sourcing.md](docs/schema-sourcing.md)
-- [docs/compliance](Open Standards compliance documentation)
+- [docs/compliance](docs/compliance) (Open Standards compliance documentation)
 
 ## Contributing
 
-Contributions are welcome! Please see our [CONTRIBUTING.md](CONTRIBUTING.md) for the full development workflow, MR requirements, and release process.
+Contributions are welcome! Please see our [CONTRIBUTING.md](CONTRIBUTING.md) for the local verification workflow, code style guidelines, and merge request requirements.
 
 There are instructions for [troubleshooting and getting help](docs/troubleshooting.md).
 
