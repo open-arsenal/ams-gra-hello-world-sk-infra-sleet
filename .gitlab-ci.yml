@@ -1,48 +1,15 @@
 variables:
   LA_CAL_HARNESS_IMAGE: "${CI_REGISTRY}/$HELLO_WORLD_SK_NAMESPACE/test/la-cal-harness"
-  LA_CAL_HARNESS_TAG: "v2026.10.01"
+  LA_CAL_HARNESS_TAG: "v2026.10.02"
 
 include:
-  - component: $CI_SERVER_FQDN/$HELLO_WORLD_SK_NAMESPACE/ci-components/hwsk-service@v1.2.5
+  - component: $CI_SERVER_FQDN/$HELLO_WORLD_SK_NAMESPACE/ci-components/hwsk-service@v1.3.1
     inputs:
       project_name: "sleet"
       publish_artifacts:
         - "/build/target/release/sleet"
 
-# ── Content-Addressable Builder Base Caching & Runner Tuning ──────────────────
-
-.build-builder-base:
-  before_script:
-    - buildah --version
-    - buildah login -u "${CI_REGISTRY_USER}" -p "${CI_REGISTRY_PASSWORD}" "${CI_REGISTRY}"
-    - |
-      BUILDER_BASE_HASH=$(sha256sum Containerfile rust-toolchain.toml Cargo.lock | sha256sum | cut -c1-16)
-      BUILDER_BASE_TAG="${CI_REGISTRY_IMAGE}/builder:base-${BUILDER_BASE_HASH}-${ARCH}"
-      echo "Computed builder dependency hash: ${BUILDER_BASE_HASH} (arch: ${ARCH})"
-      BASE_BUILDER_ARG=""
-      if buildah pull "${BUILDER_BASE_TAG}"; then
-        echo "Found pre-built builder base image: ${BUILDER_BASE_TAG}. Using as builder base."
-        BASE_BUILDER_ARG="--build-arg BASE_BUILDER_IMAGE=${BUILDER_BASE_TAG}"
-      else
-        echo "No pre-built builder base found for hash ${BUILDER_BASE_HASH}. Compiling base dependencies..."
-        buildah bud --layers \
-          --target deps \
-          --build-arg BUILD_IMAGE="quay.io/almalinuxorg/almalinux:10.1-20260129" \
-          -t "${BUILDER_BASE_TAG}" \
-          -f Containerfile .
-        hwsk-push-retry --image "${BUILDER_BASE_TAG}"
-        BASE_BUILDER_ARG="--build-arg BASE_BUILDER_IMAGE=${BUILDER_BASE_TAG}"
-      fi
-  script:
-    - >-
-      buildah bud --layers
-      ${BASE_BUILDER_ARG}
-      --target builder
-      --build-arg BUILD_IMAGE="quay.io/almalinuxorg/almalinux:10.1-20260129"
-      -t "${BUILDER_IMAGE_SHA}" -f Containerfile .
-    - hwsk-push-retry --image "${BUILDER_IMAGE_SHA}"
-    - buildah tag "${BUILDER_IMAGE_SHA}" "${EXTRA_TAG}"
-    - hwsk-push-retry --image "${EXTRA_TAG}"
+# ── Runner Tuning ─────────────────────────────────────────────────────────────
 
 build-builder-amd64:
   tags:
