@@ -21,7 +21,16 @@ RUN dnf install -y gcc git make ca-certificates curl python3 pkgconf-pkg-config 
 
 COPY rust-toolchain.toml /tmp/rust-toolchain.toml
 RUN RUST_VERSION=$(grep 'channel' /tmp/rust-toolchain.toml | awk -F'"' '{print $2}') \
-    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain ${RUST_VERSION} \
+    && case "$(uname -m)" in \
+         x86_64) RUST_ARCH="x86_64-unknown-linux-gnu"; RUSTUP_SHA256="dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71" ;; \
+         aarch64) RUST_ARCH="aarch64-unknown-linux-gnu"; RUSTUP_SHA256="15f6e4ce9f583b929c996c91562bad6d4454f3281de858b02cdfdef615fac433" ;; \
+         *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
+       esac \
+    && curl --proto '=https' --tlsv1.2 -sSf -o /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/1.29.1/${RUST_ARCH}/rustup-init" \
+    && echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c - \
+    && chmod +x /tmp/rustup-init \
+    && /tmp/rustup-init -y --default-toolchain "${RUST_VERSION}" \
+    && rm -f /tmp/rustup-init \
     && rm -f /tmp/rust-toolchain.toml
 
 ENV PATH="/root/.cargo/bin:${PATH}"
