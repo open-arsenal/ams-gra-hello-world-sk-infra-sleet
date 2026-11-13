@@ -181,6 +181,11 @@ ContentKind = Literal[
     "empty", "sequence", "choice", "extension_sequence", "extension_choice"
 ]
 
+# XSD prose can cite bare URLs, which rustdoc reports as `rustdoc::bare_urls`.
+# A URL already written as `<...>` is left alone.
+BARE_URL_PATTERN = re.compile(r"(?<!<)\bhttps?://[^\s<>\[\]\\]+")
+URL_TRAILING_PUNCTUATION = ".,;:!?"
+
 
 @dataclass(frozen=True)
 class GlobalElementDecl:
@@ -1021,8 +1026,16 @@ def render_rust_doc(documentation: str | None, fallback: str) -> list[str]:
 
 
 def escape_rustdoc_text(text: str) -> str:
-    """Escape XSD prose that rustdoc would otherwise parse as links."""
-    return text.replace("[", r"\[").replace("]", r"\]")
+    """Escape XSD prose that rustdoc would otherwise parse as links or flag as bare URLs."""
+    escaped = text.replace("[", r"\[").replace("]", r"\]")
+    return BARE_URL_PATTERN.sub(render_rustdoc_autolink, escaped)
+
+
+def render_rustdoc_autolink(match: re.Match[str]) -> str:
+    """Render a bare URL as a rustdoc automatic link, leaving sentence punctuation outside it."""
+    url = match.group(0)
+    target = url.rstrip(URL_TRAILING_PUNCTUATION)
+    return f"<{target}>{url[len(target):]}"
 
 
 def render_rust_field_declaration(
@@ -1307,6 +1320,24 @@ class DiscoveryTests(unittest.TestCase):
         rendered = render_rust_doc("Range [0,1] for [Capability]Command.", "unused")
 
         self.assertEqual(rendered, [r"/// Range \[0,1\] for \[Capability\]Command."])
+
+    def test_generated_rustdoc_renders_bare_urls_as_automatic_links(self) -> None:
+        rendered = render_rust_doc(
+            "Reference http://example.org/a/b.html. See https://example.org/c, too.",
+            "unused",
+        )
+
+        self.assertEqual(
+            rendered,
+            [
+                "/// Reference <http://example.org/a/b.html>. See <https://example.org/c>, too."
+            ],
+        )
+
+    def test_generated_rustdoc_keeps_existing_automatic_links(self) -> None:
+        rendered = render_rust_doc("Reference <http://example.org/a>.", "unused")
+
+        self.assertEqual(rendered, ["/// Reference <http://example.org/a>."])
 
     def test_generated_uci_message_enum_exists(self) -> None:
         self.assertIn("pub enum UciMessage {", self.rust_source)
