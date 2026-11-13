@@ -26,6 +26,14 @@
 4. `UNSUB <sid>`
    - Removes subscription.
 
+#### Schema validation: `xs:hexBinary` length facets
+
+- For `PUB` payload values whose type derives from `xs:hexBinary`, the `length`, `minLength`, and `maxLength` facets count octets, not hexadecimal digits. One octet is two hexadecimal digits, so a type restricted to `length="32"` requires exactly 64 hexadecimal digits.
+- Primitive validation runs before the length facets. A value that is not a JSON string, has an odd number of digits, or contains a non-hexadecimal character still fails primitive validation, whatever its length.
+- Length facets on every other primitive type keep their existing behavior and count characters.
+- A violation is rejected like any other schema validation failure, with `-ERR Invalid-Message`.
+- This describes the unit used by these three facets only. It is not a statement of general XML Schema conformance and does not change how whitespace in values is handled.
+
 #### Delivery and acknowledgments
 
 - `PUB` accepts a schema-valid message for routing, but per-subscriber delivery is best effort.

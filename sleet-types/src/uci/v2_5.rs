@@ -34079,7 +34079,7 @@ pub struct PointTargetType {
 }
 
 /// Contains the x and y coordinates of polar motion. Reference
-/// http://www.iers.org/IERS/EN/Science/EarthRotation/PolarMotion.html.
+/// <http://www.iers.org/IERS/EN/Science/EarthRotation/PolarMotion.html>.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PolarMotionType {
     /// The X position of the pole in the direction of Greenwich, units of arcsec. A common range is
@@ -40344,7 +40344,7 @@ pub struct TimeAndPolarDataType {
     #[serde(rename = "UT1_Rate")]
     pub ut1_rate: f64,
     /// Indicates the x and y coordinates of polar motion. Reference
-    /// http://www.iers.org/IERS/EN/Science/EarthRotation/PolarMotion.html.
+    /// <http://www.iers.org/IERS/EN/Science/EarthRotation/PolarMotion.html>.
     #[serde(rename = "PolarMotion")]
     pub polar_motion: PolarMotionType,
     /// Represents the number of terms of the nutation model to be used.

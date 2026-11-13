@@ -53,11 +53,11 @@ pub struct CompiledFacets {
     pub min_exclusive_int: Option<i128>,
     /// Exact upper exclusive integer bound from `xs:maxExclusive`.
     pub max_exclusive_int: Option<i128>,
-    /// Minimum lexical length from `xs:minLength`.
+    /// Minimum length from `xs:minLength` (characters; octets for `xs:hexBinary`).
     pub min_length: Option<u32>,
-    /// Maximum lexical length from `xs:maxLength`.
+    /// Maximum length from `xs:maxLength` (characters; octets for `xs:hexBinary`).
     pub max_length: Option<u32>,
-    /// Exact lexical length from `xs:length`.
+    /// Exact length from `xs:length` (characters; octets for `xs:hexBinary`).
     pub length: Option<u32>,
     /// Maximum total digit count from `xs:totalDigits`.
     pub total_digits: Option<u32>,
@@ -209,11 +209,15 @@ impl CompiledFacets {
     }
 
     /// Validate a JSON value against all compiled facets.
+    ///
+    /// `primitive` is the resolved XSD primitive of the value's type. It selects
+    /// the unit used by the length facets: octets for `xs:hexBinary`, characters
+    /// otherwise.
     #[allow(clippy::too_many_lines)]
     pub fn validate(
         &self,
         value: &Value,
-        _primitive: &str,
+        primitive: &str,
         path: &str,
     ) -> Result<(), FacetViolation> {
         let Some(lexical) = lexical_value(value) else {
@@ -249,7 +253,17 @@ impl CompiledFacets {
             }
         }
 
-        let Ok(length) = u32::try_from(lexical.chars().count()) else {
+        // XML Schema measures hexBinary length in octets (two hex digits each),
+        // not in characters. The validator has already confirmed that a
+        // hexBinary value is a string of an even number of ASCII hex digits
+        // before facets run, so halving the digit count yields the octet count
+        // without decoding.
+        let measured_length = if primitive == "xs:hexBinary" {
+            lexical.len() / 2
+        } else {
+            lexical.chars().count()
+        };
+        let Ok(length) = u32::try_from(measured_length) else {
             return Err(FacetViolation {
                 facet: "length".to_owned(),
                 detail: "lexical length exceeds u32".to_owned(),
@@ -744,6 +758,101 @@ mod tests {
                 .validate(&json!("ab"), "xs:string", "root")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn hex_binary_length_facet_counts_octets() {
+        let (compiled, warnings) = CompiledFacets::compile(&[Facet::Length(32)]);
+        assert!(warnings.is_empty());
+
+        for accepted in [
+            "00".repeat(32),
+            "ff".repeat(32),
+            "FF".repeat(32),
+            "aB".repeat(32),
+            "0123456789abcdefABCDEF0123456789abcdefABCDEF0123456789abcdefABCD".to_owned(),
+        ] {
+            assert_eq!(accepted.len(), 64);
+            assert!(
+                compiled
+                    .validate(&json!(accepted), "xs:hexBinary", "root")
+                    .is_ok(),
+                "32-octet value '{accepted}' should satisfy length=32"
+            );
+        }
+
+        for (octets, hex) in [
+            (16, "AB".repeat(16)),
+            (31, "AB".repeat(31)),
+            (33, "AB".repeat(33)),
+        ] {
+            let error = compiled
+                .validate(&json!(hex), "xs:hexBinary", "Message.Hash")
+                .expect_err("octet count should not match length=32");
+            assert_eq!(error.facet, "length");
+            assert_eq!(error.path, "Message.Hash");
+            assert_eq!(error.detail, format!("length {octets} != 32"));
+        }
+    }
+
+    #[test]
+    fn hex_binary_min_and_max_length_count_octets() {
+        let (min_two, _) = CompiledFacets::compile(&[Facet::MinLength(2)]);
+        let error = min_two
+            .validate(&json!("AB"), "xs:hexBinary", "root")
+            .expect_err("one octet should violate minLength=2");
+        assert_eq!(error.facet, "minLength");
+        assert_eq!(error.detail, "length 1 < 2");
+        assert!(
+            min_two
+                .validate(&json!("ABCD"), "xs:hexBinary", "root")
+                .is_ok(),
+            "two octets should satisfy minLength=2"
+        );
+
+        let (max_four, _) = CompiledFacets::compile(&[Facet::MaxLength(4)]);
+        assert!(
+            max_four
+                .validate(&json!("DEADBEEF"), "xs:hexBinary", "root")
+                .is_ok(),
+            "four octets should satisfy maxLength=4"
+        );
+        let error = max_four
+            .validate(&json!("DEADBEEF00"), "xs:hexBinary", "root")
+            .expect_err("five octets should violate maxLength=4");
+        assert_eq!(error.facet, "maxLength");
+        assert_eq!(error.detail, "length 5 > 4");
+    }
+
+    #[test]
+    fn hex_binary_zero_length_accepts_empty_value() {
+        let (compiled, _) = CompiledFacets::compile(&[Facet::Length(0)]);
+        assert!(
+            compiled
+                .validate(&json!(""), "xs:hexBinary", "root")
+                .is_ok()
+        );
+        assert!(
+            compiled
+                .validate(&json!("00"), "xs:hexBinary", "root")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn string_length_facet_still_counts_characters() {
+        let (compiled, _) = CompiledFacets::compile(&[Facet::Length(2)]);
+        assert!(
+            compiled
+                .validate(&json!("é水"), "xs:string", "root")
+                .is_ok(),
+            "two non-ASCII characters should satisfy string length=2"
+        );
+        let error = compiled
+            .validate(&json!("AABB"), "xs:string", "root")
+            .expect_err("four characters should violate string length=2");
+        assert_eq!(error.facet, "length");
+        assert_eq!(error.detail, "length 4 != 2");
     }
 
     #[test]
