@@ -88,3 +88,4 @@ docs/html/
 !/config/services.d/squall-rf-oms-adapter.toml
 !/config/services.d/squall-ir.toml
 !/config/services.d/squall-rf.toml
+!/config/services.d/service-controller.toml

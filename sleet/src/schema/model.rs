@@ -52,12 +52,20 @@ pub enum ComplexContent {
     /// No child elements (empty content).
     Empty,
     /// `xs:sequence` containing child elements.
-    Sequence { elements: Vec<Element> },
+    Sequence {
+        /// Ordered child elements declared in the sequence.
+        elements: Vec<Element>,
+    },
     /// `xs:choice` containing child elements.
-    Choice { elements: Vec<Element> },
+    Choice {
+        /// Mutually exclusive child elements declared in the choice.
+        elements: Vec<Element>,
+    },
     /// `xs:complexContent/xs:extension` — inherits from a base type.
     Extension {
+        /// Name of the base complex type being extended.
         base: String,
+        /// Additional sequence or choice elements declared by the extension.
         content: Option<Box<ExtensionContent>>,
     },
 }
@@ -66,9 +74,15 @@ pub enum ComplexContent {
 #[derive(Debug, Clone)]
 pub enum ExtensionContent {
     /// Extension adds a `xs:sequence`.
-    Sequence { elements: Vec<Element> },
+    Sequence {
+        /// Ordered child elements added by the sequence extension.
+        elements: Vec<Element>,
+    },
     /// Extension adds a `xs:choice`.
-    Choice { elements: Vec<Element> },
+    Choice {
+        /// Mutually exclusive child elements added by the choice extension.
+        elements: Vec<Element>,
+    },
 }
 
 /// A local `xs:element` declaration within a complex type.
@@ -125,17 +139,29 @@ pub struct Restriction {
 /// XSD facet constraint on a simple type restriction.
 #[derive(Debug, Clone)]
 pub enum Facet {
+    /// Allowed lexical value from `xs:enumeration`.
     Enumeration(String),
+    /// Regular expression constraint from `xs:pattern`.
     Pattern(String),
+    /// Lower inclusive numeric bound from `xs:minInclusive`.
     MinInclusive(String),
+    /// Upper inclusive numeric bound from `xs:maxInclusive`.
     MaxInclusive(String),
+    /// Lower exclusive numeric bound from `xs:minExclusive`.
     MinExclusive(String),
+    /// Upper exclusive numeric bound from `xs:maxExclusive`.
     MaxExclusive(String),
+    /// Minimum lexical length from `xs:minLength`.
     MinLength(u32),
+    /// Maximum lexical length from `xs:maxLength`.
     MaxLength(u32),
+    /// Exact lexical length from `xs:length`.
     Length(u32),
+    /// Maximum total digit count from `xs:totalDigits`.
     TotalDigits(u32),
+    /// Maximum fractional digit count from `xs:fractionDigits`.
     FractionDigits(u32),
+    /// Sibling `xs:pattern` constraints evaluated as a logical OR at one restriction level.
     PatternGroup(Vec<String>),
 }
 

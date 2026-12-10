@@ -10,15 +10,15 @@ categories = ["network-programming"]
 readme = "../README.md"
 
 [dependencies]
-futures-util = "0.3"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+futures-util = "0.3.34"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
 sleet-types = { path = "../sleet-types" }
-tokio = { version = "1", features = ["net"] }
-tokio-tungstenite = "0.29"
+tokio = { version = "1.53.1", features = ["net"] }
+tokio-tungstenite = "0.30.0"
 
 [dev-dependencies]
-tokio = { version = "1", features = [
+tokio = { version = "1.53.1", features = [
   "macros",
   "rt-multi-thread",
   "net",

@@ -13,6 +13,22 @@ allowed_topics = [
   "mission.system-status",
   "mission.service-status"
 ]
+allowed_pub_topics = [
+  "mission.service-status"
+]
+allowed_sub_topics = [
+  "mission.esm-activity",
+  "mission.navigation-report",
+  "mission.observation-measurement-report",
+  "mission.operator-notification",
+  "mission.po-activity",
+  "mission.position-report",
+  "mission.position-report-detailed",
+  "mission.signal-report",
+  "mission.subsystem-status",
+  "mission.system-status",
+  "mission.service-status"
+]
 
 [[topic_bindings]]
 topic = "mission.esm-activity"

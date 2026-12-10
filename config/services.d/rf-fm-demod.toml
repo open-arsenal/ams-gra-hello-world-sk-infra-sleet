@@ -5,6 +5,13 @@ allowed_topics = [
   "mission.signal-report",
   "mission.service-status"
 ]
+allowed_pub_topics = [
+  "mission.signal-report",
+  "mission.service-status"
+]
+allowed_sub_topics = [
+  "mission.position-report"
+]
 
 [[topic_bindings]]
 topic = "mission.position-report"

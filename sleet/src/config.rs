@@ -67,8 +67,13 @@ pub struct ServiceConfig {
     pub service_id: String,
     /// Service UUID.
     pub service_uuid: Uuid,
-    /// Topics this service is authorized to PUB/SUB on.
+    /// Topics this service is authorized to PUB/SUB on (superset validated at load time).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub allowed_topics: Vec<String>,
+    /// Topics this service is authorized to PUB on.
+    pub allowed_pub_topics: Vec<String>,
+    /// Topics this service is authorized to SUB on.
+    pub allowed_sub_topics: Vec<String>,
     /// Optional per-topic message type restrictions.
     ///
     /// Maps topic names to the set of OMS message names (global element names)
@@ -143,6 +148,12 @@ pub enum ConfigError {
     TopicBindingDuplicateTopic { path: PathBuf, topic: String },
     /// A `topic_bindings` entry has an empty `allowed_messages` list.
     TopicBindingEmptyMessages { path: PathBuf, topic: String },
+    /// A directional topic list references a topic not in `allowed_topics`.
+    DirectionalTopicNotAllowed {
+        path: PathBuf,
+        field: &'static str,
+        topic: String,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -254,6 +265,13 @@ impl fmt::Display for ConfigError {
                     topic
                 )
             }
+            Self::DirectionalTopicNotAllowed { path, field, topic } => {
+                write!(
+                    f,
+                    "{}: {field} topic '{topic}' is not in allowed_topics",
+                    path.display()
+                )
+            }
         }
     }
 }
@@ -301,6 +319,8 @@ struct RawServiceConfig {
     service_id: Option<String>,
     service_uuid: Option<String>,
     allowed_topics: Option<Vec<String>>,
+    allowed_pub_topics: Option<Vec<String>>,
+    allowed_sub_topics: Option<Vec<String>>,
     topic_bindings: Option<Vec<RawTopicBinding>>,
 }
 
@@ -369,14 +389,37 @@ pub fn load(server_path: &Path) -> Result<Config, ConfigError> {
     })
 }
 
+#[derive(Default)]
+struct ServerEnvOverrides {
+    namespace_uuid: Option<String>,
+    bind_address: Option<String>,
+    metrics_address: Option<String>,
+    metrics_port: Option<String>,
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 fn load_server(server_path: &Path) -> Result<ServerConfig, ConfigError> {
-    load_server_with_env(server_path, std::env::var("SLEET_NAMESPACE_UUID").ok())
+    load_server_with_env(
+        server_path,
+        &ServerEnvOverrides {
+            namespace_uuid: std::env::var("SLEET_NAMESPACE_UUID").ok(),
+            bind_address: non_empty_env("SLEET_BIND_ADDRESS"),
+            metrics_address: non_empty_env("SLEET_METRICS_ADDRESS"),
+            metrics_port: non_empty_env("SLEET_METRICS_PORT"),
+        },
+    )
 }
 
 #[allow(clippy::too_many_lines)]
 fn load_server_with_env(
     server_path: &Path,
-    env_namespace: Option<String>,
+    env: &ServerEnvOverrides,
 ) -> Result<ServerConfig, ConfigError> {
     let server_text = std::fs::read_to_string(server_path).map_err(|e| ConfigError::Io {
         path: server_path.to_path_buf(),
@@ -393,13 +436,20 @@ fn load_server_with_env(
         require_field(raw.system_label.as_ref(), "system_label", server_path)?.to_owned();
 
     let bind_addr_str = require_field(raw.bind_addr.as_ref(), "bind_addr", server_path)?;
-    let bind_addr: SocketAddr =
+    let mut bind_addr: SocketAddr =
         bind_addr_str
             .parse()
             .map_err(|_| ConfigError::InvalidBindAddr {
                 path: server_path.to_path_buf(),
                 value: bind_addr_str.to_owned(),
             })?;
+    if let Some(ref addr_str) = env.bind_address {
+        let ip: std::net::IpAddr = addr_str.parse().map_err(|_| ConfigError::InvalidBindAddr {
+            path: server_path.to_path_buf(),
+            value: format!("invalid SLEET_BIND_ADDRESS: {addr_str}"),
+        })?;
+        bind_addr.set_ip(ip);
+    }
 
     let schema_path_str = require_field(raw.schema_path.as_ref(), "schema_path", server_path)?;
     let schema_path = PathBuf::from(schema_path_str);
@@ -410,7 +460,9 @@ fn load_server_with_env(
     let schema_version =
         require_field(raw.schema_version.as_ref(), "schema_version", server_path)?.to_owned();
 
-    let namespace_uuid_str = env_namespace
+    let namespace_uuid_str = env
+        .namespace_uuid
+        .clone()
         .or_else(|| raw.namespace_uuid.clone())
         .unwrap_or_else(|| "507e1ce1-1111-4444-8888-507e1ce11111".to_owned());
     let namespace_uuid =
@@ -467,14 +519,27 @@ fn load_server_with_env(
         });
     }
 
-    let metrics_bind_addr = if let Ok(port_str) = std::env::var("SLEET_METRICS_PORT") {
+    let metrics_ip_override = if let Some(ref addr_str) = env.metrics_address {
+        Some(addr_str.parse::<std::net::IpAddr>().map_err(|_| {
+            ConfigError::InvalidMetricsBindAddr {
+                path: server_path.to_path_buf(),
+                value: format!("invalid SLEET_METRICS_ADDRESS: {addr_str}"),
+            }
+        })?)
+    } else {
+        None
+    };
+
+    let metrics_bind_addr = if let Some(ref port_str) = env.metrics_port {
         let port = port_str
             .parse::<u16>()
             .map_err(|_| ConfigError::InvalidMetricsBindAddr {
                 path: server_path.to_path_buf(),
                 value: format!("invalid SLEET_METRICS_PORT: {port_str}"),
             })?;
-        let ip = if let Some(bind_addr_str) = raw.metrics_bind_addr.as_deref() {
+        let ip = if let Some(ip) = metrics_ip_override {
+            ip
+        } else if let Some(bind_addr_str) = raw.metrics_bind_addr.as_deref() {
             let addr: std::net::SocketAddr =
                 bind_addr_str
                     .parse()
@@ -484,18 +549,21 @@ fn load_server_with_env(
                     })?;
             addr.ip()
         } else {
-            std::net::Ipv4Addr::UNSPECIFIED.into()
+            std::net::Ipv4Addr::LOCALHOST.into()
         };
         Some(std::net::SocketAddr::new(ip, port))
     } else if let Some(bind_addr_str) = raw.metrics_bind_addr.as_deref() {
-        Some(
+        let mut addr: std::net::SocketAddr =
             bind_addr_str
                 .parse()
                 .map_err(|_| ConfigError::InvalidMetricsBindAddr {
                     path: server_path.to_path_buf(),
                     value: bind_addr_str.to_owned(),
-                })?,
-        )
+                })?;
+        if let Some(ip) = metrics_ip_override {
+            addr.set_ip(ip);
+        }
+        Some(addr)
     } else {
         None
     };
@@ -617,14 +685,67 @@ fn load_single_service(path: &Path) -> Result<ServiceConfig, ConfigError> {
         }
     };
 
+    let directional_mode = raw.allowed_pub_topics.is_some() || raw.allowed_sub_topics.is_some();
+    let publish_topics = parse_directional_topics(
+        raw.allowed_pub_topics.as_ref(),
+        "allowed_pub_topics",
+        &allowed_topics,
+        directional_mode,
+        path,
+    )?;
+    let subscribe_topics = parse_directional_topics(
+        raw.allowed_sub_topics.as_ref(),
+        "allowed_sub_topics",
+        &allowed_topics,
+        directional_mode,
+        path,
+    )?;
+
     let topic_bindings = parse_topic_bindings(raw.topic_bindings, &allowed_topics, path)?;
 
     Ok(ServiceConfig {
         service_id,
         service_uuid,
         allowed_topics,
+        allowed_pub_topics: publish_topics,
+        allowed_sub_topics: subscribe_topics,
         topic_bindings,
     })
+}
+
+fn parse_directional_topics(
+    raw_topics: Option<&Vec<String>>,
+    field: &'static str,
+    allowed_topics: &[String],
+    directional_mode: bool,
+    path: &Path,
+) -> Result<Vec<String>, ConfigError> {
+    let Some(topics) = raw_topics else {
+        return Ok(if directional_mode {
+            Vec::new()
+        } else {
+            allowed_topics.to_vec()
+        });
+    };
+
+    for topic in topics {
+        if !validate_identifier(topic) {
+            return Err(ConfigError::InvalidIdentifier {
+                path: path.to_path_buf(),
+                field,
+                value: topic.clone(),
+            });
+        }
+        if !allowed_topics.contains(topic) {
+            return Err(ConfigError::DirectionalTopicNotAllowed {
+                path: path.to_path_buf(),
+                field,
+                topic: topic.clone(),
+            });
+        }
+    }
+
+    Ok(topics.clone())
 }
 
 /// Parse and validate optional `[[topic_bindings]]` entries.
@@ -861,15 +982,58 @@ mod tests {
             "svc2.toml",
             "service_id = \"svc-b\"\n\
              service_uuid = \"550e8400-e29b-41d4-a716-446655440002\"\n\
-             allowed_topics = [\"topic2\", \"topic3\"]\n",
+             allowed_topics = [\"topic2\", \"topic3\"]\n\
+             allowed_pub_topics = [\"topic2\"]\n\
+             allowed_sub_topics = [\"topic3\"]\n",
         );
 
         let cfg = load(&server_path).unwrap();
         assert_eq!(cfg.services.len(), 2);
 
+        let svc_b = cfg
+            .services
+            .iter()
+            .find(|s| s.service_id == "svc-b")
+            .unwrap();
+        assert_eq!(svc_b.allowed_pub_topics, vec!["topic2"]);
+        assert_eq!(svc_b.allowed_sub_topics, vec!["topic3"]);
+
         let ids: HashSet<&str> = cfg.services.iter().map(|s| s.service_id.as_str()).collect();
         assert!(ids.contains("svc-a"));
         assert!(ids.contains("svc-b"));
+    }
+
+    #[test]
+    fn partial_directional_topics_defaults_omitted_direction_empty_and_rejects_outside_superset() {
+        let fix = TestFixture::new();
+        let server_path = fix.write_server("");
+        fix.write_service(
+            "sub-only.toml",
+            "service_id = \"sub-only\"\n\
+             service_uuid = \"550e8400-e29b-41d4-a716-446655440010\"\n\
+             allowed_topics = [\"topic-a\", \"topic-b\"]\n\
+             allowed_sub_topics = [\"topic-a\"]\n",
+        );
+
+        let cfg = load(&server_path).unwrap();
+        assert!(cfg.services[0].allowed_pub_topics.is_empty());
+        assert_eq!(cfg.services[0].allowed_sub_topics, vec!["topic-a"]);
+
+        fix.write_service(
+            "bad-dir.toml",
+            "service_id = \"bad-dir\"\n\
+             service_uuid = \"550e8400-e29b-41d4-a716-446655440011\"\n\
+             allowed_topics = [\"topic-a\"]\n\
+             allowed_pub_topics = [\"topic-outside\"]\n",
+        );
+        assert!(matches!(
+            load(&server_path),
+            Err(ConfigError::DirectionalTopicNotAllowed {
+                field: "allowed_pub_topics",
+                ref topic,
+                ..
+            }) if topic == "topic-outside"
+        ));
     }
 
     #[test]
@@ -1074,7 +1238,13 @@ mod tests {
 
         let custom_ns_str = "11111111-2222-3333-4444-555555555555";
 
-        let result = load_server_with_env(&path, Some(custom_ns_str.to_owned()));
+        let result = load_server_with_env(
+            &path,
+            &ServerEnvOverrides {
+                namespace_uuid: Some(custom_ns_str.to_owned()),
+                ..ServerEnvOverrides::default()
+            },
+        );
 
         let config = result.expect("config should load successfully");
 
@@ -1084,6 +1254,35 @@ mod tests {
 
         assert_eq!(config.system_uuid, expected_sys);
         assert_eq!(config.subsystem_uuid, expected_sub);
+
+        let loopback_metrics = load_server_with_env(
+            &path,
+            &ServerEnvOverrides {
+                metrics_port: Some("21312".to_owned()),
+                ..ServerEnvOverrides::default()
+            },
+        )
+        .expect("metrics port fallback should default to loopback");
+        assert_eq!(
+            loopback_metrics.metrics_bind_addr.map(|a| a.to_string()),
+            Some("127.0.0.1:21312".to_owned())
+        );
+
+        let overridden = load_server_with_env(
+            &path,
+            &ServerEnvOverrides {
+                bind_address: Some("0.0.0.0".to_owned()),
+                metrics_address: Some("0.0.0.0".to_owned()),
+                metrics_port: Some("21312".to_owned()),
+                ..ServerEnvOverrides::default()
+            },
+        )
+        .expect("address overrides should apply");
+        assert_eq!(overridden.bind_addr.to_string(), "0.0.0.0:9000");
+        assert_eq!(
+            overridden.metrics_bind_addr.map(|a| a.to_string()),
+            Some("0.0.0.0:21312".to_owned())
+        );
     }
 
     #[test]
@@ -1936,5 +2135,63 @@ mod tests {
         assert_eq!(config.server.max_frame_size, 500);
         assert_eq!(config.server.max_write_buffer_size, 2000);
         assert_eq!(config.server.max_connections, 50);
+    }
+
+    #[test]
+    fn harness_server_config_loads_harness_tester_and_test_service() {
+        let fix = TestFixture::new();
+        let schema_path = fix.schema_path();
+        fs::write(&schema_path, "<xs:schema/>").unwrap();
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("sleet crate must reside in workspace root");
+        let harness_server_src = repo_root.join("config/harness-server.toml");
+        let harness_services_dir = repo_root.join("config/harness-services.d");
+
+        let harness_server_text = fs::read_to_string(&harness_server_src).unwrap();
+        let rewritten_server_text = harness_server_text
+            .lines()
+            .map(|line| {
+                if line.trim_start().starts_with("schema_path") {
+                    format!("schema_path = \"{}\"", schema_path.display())
+                } else if line.trim_start().starts_with("services_dir") {
+                    format!("services_dir = \"{}\"", harness_services_dir.display())
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let server_path = fix.server_path();
+        fs::write(&server_path, rewritten_server_text).unwrap();
+
+        let cfg = load(&server_path).expect("harness-server.toml must load cleanly");
+        assert_eq!(cfg.server.bind_addr.to_string(), "127.0.0.1:9000");
+        assert_eq!(
+            cfg.server.metrics_bind_addr.map(|addr| addr.to_string()),
+            Some("127.0.0.1:21312".to_owned())
+        );
+
+        let by_id: HashMap<&str, &ServiceConfig> = cfg
+            .services
+            .iter()
+            .map(|svc| (svc.service_id.as_str(), svc.as_ref()))
+            .collect();
+
+        let harness_tester = by_id
+            .get("harness-tester")
+            .expect("harness-tester service must be registered");
+        assert_eq!(
+            harness_tester.service_uuid.to_string(),
+            "00000000-0000-4000-8000-000000000001"
+        );
+        assert!(
+            harness_tester
+                .topic_bindings
+                .get("mission.position-report")
+                .is_some_and(|msgs| msgs.contains("PositionReport"))
+        );
     }
 }

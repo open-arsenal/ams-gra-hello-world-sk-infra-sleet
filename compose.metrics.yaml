@@ -7,7 +7,7 @@
 
 services:
   prometheus:
-    image: quay.io/prometheus/prometheus:v3.13.4
+    image: quay.io/prometheus/prometheus:v3.15.0
     container_name: prometheus
     ports:
       - "9091:9090"
@@ -21,7 +21,7 @@ services:
       - '--web.enable-lifecycle'
 
   grafana:
-    image: docker.io/grafana/grafana:13.0.11
+    image: docker.io/grafana/grafana:13.2.2
     container_name: grafana
     ports:
       - "3000:3000"
