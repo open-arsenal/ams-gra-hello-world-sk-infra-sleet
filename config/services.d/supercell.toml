@@ -3,8 +3,16 @@ service_uuid = "9680a6bc-b7c7-49ce-ace9-a90a6b893499"
 allowed_topics = [
   "mission.navigation-report",
   "mission.position-report",
-  "mission.system-status"
+  "mission.system-status",
+  "mission.service-status"
 ]
+allowed_pub_topics = [
+  "mission.navigation-report",
+  "mission.position-report",
+  "mission.system-status",
+  "mission.service-status"
+]
+allowed_sub_topics = []
 
 [[topic_bindings]]
 topic = "mission.navigation-report"
@@ -17,4 +25,8 @@ allowed_messages = ["PositionReport"]
 [[topic_bindings]]
 topic = "mission.system-status"
 allowed_messages = ["SystemStatus"]
+
+[[topic_bindings]]
+topic = "mission.service-status"
+allowed_messages = ["ServiceStatus"]
 

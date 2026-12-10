@@ -24,15 +24,28 @@ use super::model::{
 pub enum SchemaError {
     /// File I/O error.
     Io {
+        /// Path of the schema file that could not be read.
         path: PathBuf,
+        /// Underlying filesystem I/O error.
         source: std::io::Error,
     },
     /// Malformed XML content.
-    Xml { path: PathBuf, message: String },
+    Xml {
+        /// Path of the schema file containing malformed XML.
+        path: PathBuf,
+        /// Parser diagnostic message describing the XML error.
+        message: String,
+    },
     /// Circular `xs:include` dependency detected.
-    CircularInclude { path: PathBuf },
+    CircularInclude {
+        /// Path of the schema file that introduced the cycle.
+        path: PathBuf,
+    },
     /// Facet constraint compilation failed.
-    FacetCompilation { message: String },
+    FacetCompilation {
+        /// Diagnostic message describing the failed facet constraint.
+        message: String,
+    },
 }
 
 impl fmt::Display for SchemaError {
@@ -878,7 +891,7 @@ fn make_facet(local: &str, value: &str) -> Option<Facet> {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use super::*;
     use std::fs;
 

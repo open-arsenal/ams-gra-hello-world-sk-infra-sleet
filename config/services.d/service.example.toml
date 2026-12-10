@@ -2,6 +2,14 @@ service_id = "tracker_service"
 service_uuid = "123e4567-e89b-12d3-a456-426614174001"
 allowed_topics = ["mission", "tracks", "alerts"]
 
+# Optional directional topic allowlists.
+# - When neither key is set, both PUB and SUB fall back to allowed_topics.
+# - When only one key is set, the omitted direction fails closed (empty allowlist).
+# - Every topic in allowed_pub_topics or allowed_sub_topics must also be listed in allowed_topics.
+#
+# allowed_pub_topics = ["tracks", "alerts"]
+# allowed_sub_topics = ["mission"]
+
 # Optional: restrict which OMS message types may be published or subscribed on each topic.
 # When a topic has a binding, PUB or SUB operations with a schema-valid message
 # name not in the allowed_messages list are rejected with -ERR Illegal-State.

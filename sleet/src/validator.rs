@@ -25,43 +25,98 @@ pub enum ValidationError {
     /// Root value is not a JSON object with exactly one key.
     InvalidRootShape,
     /// The root key does not match any global element in the schema.
-    UnknownGlobalElement { name: String },
+    UnknownGlobalElement {
+        /// Unrecognized root element name.
+        name: String,
+    },
     /// A complex-type value is not a JSON object.
-    ExpectedObject { path: String },
+    ExpectedObject {
+        /// JSON path where an object was expected.
+        path: String,
+    },
     /// A JSON key does not match any declared element in the type.
-    UnknownMember { path: String, member: String },
+    UnknownMember {
+        /// JSON path of the enclosing object.
+        path: String,
+        /// Unrecognized member key name.
+        member: String,
+    },
     /// A required element is missing from the JSON object.
-    MissingRequiredMember { path: String, member: String },
+    MissingRequiredMember {
+        /// JSON path of the enclosing object.
+        path: String,
+        /// Missing required member key name.
+        member: String,
+    },
     /// An element with `maxOccurs="0"` was present in the JSON object.
-    ProhibitedMember { path: String, member: String },
+    ProhibitedMember {
+        /// JSON path of the enclosing object.
+        path: String,
+        /// Prohibited member key name.
+        member: String,
+    },
     /// Array/scalar mismatch based on `maxOccurs`.
-    OccurrenceMismatch { path: String, expected_array: bool },
+    OccurrenceMismatch {
+        /// JSON path of the mismatched element.
+        path: String,
+        /// Whether the schema requires an array (`true`) or scalar (`false`).
+        expected_array: bool,
+    },
     /// An `xs:choice` group has zero or more than one member present.
-    ChoiceViolation { path: String, present: usize },
+    ChoiceViolation {
+        /// JSON path of the object containing the choice group.
+        path: String,
+        /// Number of choice alternatives present in the object.
+        present: usize,
+    },
     /// A referenced type name is not defined in the schema.
-    UnknownType { path: String, type_name: String },
+    UnknownType {
+        /// JSON path referencing the unknown type.
+        path: String,
+        /// Unresolved XSD type name.
+        type_name: String,
+    },
     /// JSON value type does not match the expected XSD primitive.
     TypeMismatch {
+        /// JSON path of the mismatched value.
         path: String,
+        /// Expected primitive value kind description.
         expected: &'static str,
+        /// Actual JSON value kind encountered.
         found: &'static str,
     },
     /// The value violates one or more XSD facets.
     FacetViolation {
+        /// JSON path of the value violating the facet.
         path: String,
+        /// Name of the violated XSD facet.
         facet: String,
+        /// Human-readable description of the facet violation.
         detail: String,
     },
     /// The `$type` field references an unknown complex type.
-    InvalidPolymorphicType { path: String, type_name: String },
+    InvalidPolymorphicType {
+        /// JSON path of the object declaring `$type`.
+        path: String,
+        /// Invalid or unknown complex type name.
+        type_name: String,
+    },
     /// The `$type` type is not derived from the declared base type.
     NotDerivedType {
+        /// JSON path of the object declaring `$type`.
         path: String,
+        /// Declared base complex type name.
         base: String,
+        /// Concrete complex type name supplied in `$type`.
         actual: String,
     },
     /// An abstract type was used without a `$type` override.
-    AbstractTypeInstantiation { path: String, type_name: String },
+    AbstractTypeInstantiation {
+        /// JSON path of the abstractly typed element.
+        path: String,
+        /// Abstract complex type name that cannot be instantiated directly.
+        type_name: String,
+    },
 }
 
 /// Validate an OMS JSON message against the given schema.

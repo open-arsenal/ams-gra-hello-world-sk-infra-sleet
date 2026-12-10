@@ -6,7 +6,13 @@ The Sleet test suite runs against the containerized [`la-cal-harness`](https://g
 
 The harness strictly asserts against a provided configuration file containing the expected topics and services.
 Developers must maintain `config/harness.yaml` to mirror Sleet's active `config/harness-server.toml` and `harness-services.d/` directory.
-If you add a new topic or service to Sleet's testing harness, you **must** also update `config/harness.yaml` or the harness tests will fail with `-ERR Illegal-State`.
+If you add a new topic or service to Sleet's certification harness, you **must** also update `config/harness.yaml` or the certification tests will fail with `-ERR Illegal-State`.
+
+`config/harness-services.d/` contains the test-only service definition loaded by `config/harness-server.toml`:
+
+- `config/harness-services.d/harness-tester-service.toml`: registers `service_id = "harness-tester"` (`service_uuid = "00000000-0000-4000-8000-000000000001"`) across the eleven mission topics exercised by `pytest /harness/tests/cert/` (`config/harness.yaml`).
+
+This file in `config/harness-services.d/` is not copied into the production runtime container image (`Containerfile` copies only `config/services.d/*`).
 
 ## Running the Harness Locally
 

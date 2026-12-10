@@ -1,5 +1,9 @@
 target/
 .git/
+.devcontainer/
+.vscode/
+docs/
+LICENSES/
 
 # Local secrets and environment overrides
 .env

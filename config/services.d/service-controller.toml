@@ -1,0 +1,28 @@
+service_id = "service-controller"
+service_uuid = "507ff1c8-55bd-5633-b0a5-3dc399b4ac76"
+allowed_topics = [
+  "mission.service-status",
+  "mission.subsystem-status",
+  "mission.operator-notification"
+]
+allowed_pub_topics = [
+  "mission.service-status",
+  "mission.subsystem-status",
+  "mission.operator-notification"
+]
+allowed_sub_topics = [
+  "mission.service-status",
+  "mission.subsystem-status"
+]
+
+[[topic_bindings]]
+topic = "mission.service-status"
+allowed_messages = ["ServiceStatus"]
+
+[[topic_bindings]]
+topic = "mission.subsystem-status"
+allowed_messages = ["SubsystemStatus"]
+
+[[topic_bindings]]
+topic = "mission.operator-notification"
+allowed_messages = ["OperatorNotification"]

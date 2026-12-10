@@ -2,7 +2,7 @@ services:
   sleet:
     command: cargo run -p sleet -- /workspace/config/harness-server.toml
   harness:
-    image: registry.gitlab.com/open-arsenal/ams-gra/hello-world-sk/test/la-cal-harness:v2026.10.02
+    image: registry.gitlab.com/open-arsenal/ams-gra/hello-world-sk/test/la-cal-harness:v2026.11.01
     depends_on:
       sleet:
         condition: service_healthy

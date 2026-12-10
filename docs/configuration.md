@@ -40,12 +40,17 @@ Sleet uses:
 | ------------------------------------- | ---------------- | -------- | ------- | ---------------------------------------- |
 | `service_id`                          | string           | yes      | —       | Client-visible service identifier        |
 | `service_uuid`                        | UUID string      | yes      | —       | Service UUID for INFO response           |
-| `allowed_topics`                      | array of strings | yes      | —       | Topics this service can `PUB`/`SUB`      |
+| `allowed_topics`                      | array of strings | yes      | —       | Bidirectional allowlist of topics this service can `PUB`/`SUB` (also serves as the superset ceiling for directional allowlists) |
+| `allowed_pub_topics`                  | array of strings | no       | `allowed_topics` (or `[]` if only `allowed_sub_topics` is set) | Optional publish-only topic allowlist; every entry must exist in `allowed_topics` |
+| `allowed_sub_topics`                  | array of strings | no       | `allowed_topics` (or `[]` if only `allowed_pub_topics` is set) | Optional subscribe-only topic allowlist; every entry must exist in `allowed_topics` |
 | `[[topic_bindings]].topic`            | string           | no       | —       | Topic with message-type restrictions     |
 | `[[topic_bindings]].allowed_messages` | array of strings | no       | —       | Allowed OMS message names for that topic |
 
 Notes:
 
+- When neither `allowed_pub_topics` nor `allowed_sub_topics` is specified, both directions fall back to `allowed_topics`.
+- When only one directional list (`allowed_pub_topics` or `allowed_sub_topics`) is specified, the omitted direction fails closed (empty allowlist, permitting no topics in that direction).
+- Every topic listed in `allowed_pub_topics` or `allowed_sub_topics` must also appear in `allowed_topics` (startup validation fails otherwise).
 - If a topic has no `topic_bindings` entry, any schema-valid message is allowed.
 - `topic_bindings.topic` must exist in `allowed_topics`.
 - `allowed_messages` must be non-empty when present.
@@ -54,9 +59,11 @@ Notes:
 
 | Variable               | Description                                          | Overrides                                    |
 | ---------------------- | ---------------------------------------------------- | -------------------------------------------- |
-| `SLEET_NAMESPACE_UUID` | Environment-provided namespace for UUIDv5 generation | Overrides `namespace_uuid` config file value |
-| `RUST_LOG`             | Tracing filter expression                            | Overrides `log_level`                        |
-| `SLEET_METRICS_PORT`   | Admin listener port                                  | Overrides `metrics_bind_addr` port           |
+| `SLEET_NAMESPACE_UUID`  | Environment-provided namespace for UUIDv5 generation       | Overrides `namespace_uuid` config file value                         |
+| `RUST_LOG`              | Tracing filter expression                                  | Overrides `log_level`                                                |
+| `SLEET_BIND_ADDRESS`    | OWP WebSocket listener bind IP (`0.0.0.0` in `Containerfile`) | Overrides `bind_addr` IP while preserving its port                 |
+| `SLEET_METRICS_ADDRESS` | Admin listener bind IP (`0.0.0.0` in `Containerfile`)      | Overrides `metrics_bind_addr` IP (fallback `127.0.0.1` when unset)  |
+| `SLEET_METRICS_PORT`    | Admin listener port                                        | Overrides `metrics_bind_addr` port                                   |
 
 ## Compose Variables
 

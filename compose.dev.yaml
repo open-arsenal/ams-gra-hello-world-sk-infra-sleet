@@ -25,6 +25,8 @@ services:
     command: cargo run -p sleet -- /opt/sleet/config/server.toml
     environment:
       RUST_LOG: ${SLEET_LOG_LEVEL:-debug}
+      SLEET_BIND_ADDRESS: ${SLEET_BIND_ADDRESS:-0.0.0.0}
+      SLEET_METRICS_ADDRESS: ${SLEET_METRICS_ADDRESS:-0.0.0.0}
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:21312/health || exit 1"]
       interval: 5s
