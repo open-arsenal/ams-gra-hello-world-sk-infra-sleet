@@ -660,7 +660,7 @@ async fn process_pub(
 ) -> Result<(), (OwpError, String)> {
     let process_start = std::time::Instant::now();
 
-    if !service.allowed_topics.iter().any(|t| t == &topic) {
+    if !service.allowed_pub_topics.iter().any(|t| t == &topic) {
         return Err((
             OwpError::IllegalState,
             format!(
@@ -753,7 +753,7 @@ async fn process_sub(
     schema: &Schema,
     router: &Router,
 ) -> Result<(), (OwpError, String)> {
-    if !service.allowed_topics.iter().any(|t| t == &req.topic) {
+    if !service.allowed_sub_topics.iter().any(|t| t == &req.topic) {
         return Err((
             OwpError::IllegalState,
             format!(
@@ -1553,6 +1553,56 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             .await
             .expect("send sub");
         assert!(matches!(recv_parsed(&mut ws).await, ServerOp::Ok));
+
+        shutdown_server(shutdown, handle).await;
+    }
+
+    #[tokio::test]
+    async fn directional_topic_permissions_enforce_pub_and_sub_separately() {
+        let (port, shutdown, handle) = spawn_server_custom(
+            None,
+            &[
+                (
+                    "svc1.toml",
+                    "allowed_pub_topics = [\"mission\"]\nallowed_sub_topics = []\n",
+                ),
+                (
+                    "svc2.toml",
+                    "allowed_pub_topics = []\nallowed_sub_topics = [\"mission\"]\n",
+                ),
+            ],
+        )
+        .await;
+
+        let mut pub_ws = connect_with_owp(port).await;
+        init_verbose(&mut pub_ws, "svc1").await;
+
+        pub_ws
+            .send(Message::Text("PUB mission {\"Msg\":{}}".into()))
+            .await
+            .expect("send allowed pub");
+        assert!(matches!(recv_parsed(&mut pub_ws).await, ServerOp::Ok));
+
+        pub_ws
+            .send(Message::Text("SUB s1 Msg mission".into()))
+            .await
+            .expect("send disallowed sub");
+        expect_err(&mut pub_ws, OwpError::IllegalState).await;
+
+        let mut sub_ws = connect_with_owp(port).await;
+        init_verbose(&mut sub_ws, "svc2").await;
+
+        sub_ws
+            .send(Message::Text("SUB s2 Msg mission".into()))
+            .await
+            .expect("send allowed sub");
+        assert!(matches!(recv_parsed(&mut sub_ws).await, ServerOp::Ok));
+
+        sub_ws
+            .send(Message::Text("PUB mission {\"Msg\":{}}".into()))
+            .await
+            .expect("send disallowed pub");
+        expect_err(&mut sub_ws, OwpError::IllegalState).await;
 
         shutdown_server(shutdown, handle).await;
     }

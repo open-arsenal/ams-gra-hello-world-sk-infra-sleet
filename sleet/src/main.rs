@@ -7,12 +7,12 @@
 
 mod admin;
 mod config;
-mod facets;
 mod router;
-mod schema;
 mod server;
 mod telemetry;
-mod validator;
+
+#[allow(unused_imports)]
+use sleet::{facets, schema, validator};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use futures_util::future::{Either, select};
 use futures_util::pin_mut;
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
@@ -184,29 +184,77 @@ fn validate_schema_version(
     }
 }
 
+/// Collect process metrics and run Prometheus recorder upkeep for one telemetry tick.
+fn run_telemetry_tick(
+    process_collector: &metrics_process::Collector,
+    upkeep_handle: &PrometheusHandle,
+) {
+    process_collector.collect();
+    upkeep_handle.run_upkeep();
+}
+
+const DURATION_BUCKETS: &[f64] = &[
+    0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5,
+    1.0,
+];
+const MESSAGE_SIZE_BUCKETS: &[f64] = &[
+    64.0,
+    256.0,
+    1_024.0,
+    4_096.0,
+    16_384.0,
+    65_536.0,
+    262_144.0,
+    1_048_576.0,
+];
+const CLIENT_QUEUE_DEPTH_BUCKETS: &[f64] = &[
+    0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1_024.0,
+];
+
+/// Build the Prometheus recorder builder with explicit histogram buckets.
+fn build_prometheus_builder() -> Result<PrometheusBuilder, BuildError> {
+    PrometheusBuilder::new()
+        .set_buckets_for_metric(
+            Matcher::Full("sleet_message_processing_duration_seconds".to_owned()),
+            DURATION_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("sleet_validation_duration_seconds".to_owned()),
+            DURATION_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("sleet_message_size_bytes".to_owned()),
+            MESSAGE_SIZE_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("sleet_client_queue_depth".to_owned()),
+            CLIENT_QUEUE_DEPTH_BUCKETS,
+        )
+}
+
 /// Install the Prometheus recorder when the admin listener is configured.
 fn install_metrics(config: &config::Config) -> Result<Option<PrometheusHandle>, String> {
     if config.server.metrics_bind_addr.is_none() {
         return Ok(None);
     }
 
+    let handle = build_prometheus_builder()
+        .and_then(PrometheusBuilder::install_recorder)
+        .map_err(|e| format!("metrics recorder initialization error: {e}"))?;
+    telemetry::describe_metrics();
+
+    let upkeep_handle = handle.clone();
     let process_collector = metrics_process::Collector::default();
     process_collector.describe();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {
             interval.tick().await;
-            process_collector.collect();
+            run_telemetry_tick(&process_collector, &upkeep_handle);
         }
     });
 
-    PrometheusBuilder::new()
-        .install_recorder()
-        .map(|handle| {
-            telemetry::describe_metrics();
-            Some(handle)
-        })
-        .map_err(|e| format!("metrics recorder initialization error: {e}"))
+    Ok(Some(handle))
 }
 
 /// Build the shared admin endpoint state.
@@ -388,8 +436,7 @@ async fn shutdown_signal(token: CancellationToken) {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let cli_action = match parse_cli_args(std::env::args(), |k| std::env::var(k)) {
         Ok(action) => action,
         Err(message) => {
@@ -415,8 +462,14 @@ async fn main() {
         return;
     };
 
+    run_server(&config_path);
+}
+
+/// Only the long-lived server needs an asynchronous runtime.
+#[tokio::main]
+async fn run_server(config_path: &str) {
     let bootstrap_guard = telemetry::init_bootstrap();
-    let config = load_config(&config_path);
+    let config = load_config(config_path);
     init_configured_tracing(&config);
     drop(bootstrap_guard);
 
@@ -711,5 +764,80 @@ mod tests {
             err.len() <= 20 + 1024,
             "error message must be clamped to the 1024-byte limit"
         );
+    }
+
+    #[test]
+    fn prometheus_recorder_upkeep_drains_histogram_samples_into_distribution() {
+        let recorder = super::PrometheusBuilder::new()
+            .set_bucket_duration(std::time::Duration::from_millis(10))
+            .expect("bucket duration should be non-zero")
+            .set_bucket_count(std::num::NonZeroU32::new(1_000).expect("non-zero bucket count"))
+            .set_quantiles(&[1.0])
+            .expect("quantiles should be non-empty")
+            .build_recorder();
+        let handle = recorder.handle();
+        let process_collector = metrics_process::Collector::default();
+
+        metrics::with_local_recorder(&recorder, || {
+            for _ in 0..64 {
+                metrics::histogram!("sleet_message_size_bytes").record(100.0);
+            }
+            super::run_telemetry_tick(&process_collector, &handle);
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        metrics::with_local_recorder(&recorder, || {
+            metrics::histogram!("sleet_message_size_bytes").record(10.0);
+        });
+
+        let rendered = handle.render();
+        assert!(
+            rendered.contains("sleet_message_size_bytes{quantile=\"1\"} 100"),
+            "upkeep tick must drain the first 64-sample block before newer bucket samples arrive: {rendered}"
+        );
+        assert!(rendered.contains("sleet_message_size_bytes_count 65"));
+        assert!(rendered.contains("sleet_message_size_bytes_sum 6410"));
+    }
+
+    #[test]
+    fn prometheus_builder_exports_histogram_buckets_for_all_metrics() {
+        let recorder = super::build_prometheus_builder()
+            .expect("prometheus builder should configure histogram buckets")
+            .build_recorder();
+        let handle = recorder.handle();
+
+        metrics::with_local_recorder(&recorder, || {
+            metrics::histogram!("sleet_message_processing_duration_seconds").record(0.002);
+            metrics::histogram!("sleet_validation_duration_seconds").record(0.000_5);
+            metrics::histogram!("sleet_message_size_bytes").record(512.0);
+            metrics::histogram!("sleet_client_queue_depth").record(4.0);
+        });
+        handle.run_upkeep();
+
+        let rendered = handle.render();
+        for metric in [
+            "sleet_message_processing_duration_seconds",
+            "sleet_validation_duration_seconds",
+            "sleet_message_size_bytes",
+            "sleet_client_queue_depth",
+        ] {
+            assert!(
+                rendered.contains(&format!("{metric}_bucket{{le=")),
+                "missing histogram buckets for {metric}: {rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("{metric}_bucket{{le=\"+Inf\"}} 1")),
+                "missing +Inf bucket for {metric}: {rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("{metric}_sum ")),
+                "missing histogram sum for {metric}: {rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("{metric}_count 1")),
+                "missing histogram count for {metric}: {rendered}"
+            );
+        }
     }
 }
